@@ -1,5 +1,7 @@
 use stm32_metapac::flash::vals::Latency;
 
+#[cfg(all(any(stm32f4, stm32f7), ltdc))]
+use crate::ltdc::LcdClockDiv;
 #[cfg(any(stm32f4, stm32f7))]
 use crate::pac::PWR;
 #[cfg(any(stm32f413, stm32f423, stm32f412))]
@@ -9,11 +11,12 @@ pub use crate::pac::rcc::vals::{
     Pllsrc as PllSource, Ppre as APBPrescaler, Sw as Sysclk,
 };
 use crate::pac::{FLASH, RCC};
+use crate::rcc::LSI_FREQ;
 #[cfg(dsihost)]
 use crate::rcc::dsi;
 #[cfg(dsihost)]
 pub use crate::rcc::dsi::{DsiHostPllConfig, DsiPllInput, DsiPllNdiv, DsiPllOutput};
-use crate::time::Hertz;
+use crate::time::{Hertz, Prescaler};
 
 // TODO: on some F4s, PLLM is shared between all PLLs. Enforce that.
 // TODO: on some F4s, add support for plli2s_src
@@ -96,7 +99,7 @@ pub struct Config {
     pub pll: Option<Pll>,
     #[cfg(any(stm32f2, all(stm32f4, not(stm32f410)), stm32f7))]
     pub plli2s: Option<Pll>,
-    #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+    #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
     pub pllsai: Option<Pll>,
 
     pub ahb_pre: AHBPrescaler,
@@ -105,6 +108,9 @@ pub struct Config {
 
     #[cfg(dsihost)]
     pub dsi: Option<DsiHostPllConfig>,
+
+    #[cfg(all(any(stm32f4, stm32f7), ltdc))]
+    pub lcd_div: Option<LcdClockDiv>,
 
     pub ls: super::LsConfig,
 
@@ -120,22 +126,25 @@ impl Config {
         Self {
             hsi: true,
             hse: None,
-            sys: Sysclk::HSI,
-            pll_src: PllSource::HSI,
+            sys: Sysclk::Hsi,
+            pll_src: PllSource::Hsi,
             #[cfg(any(stm32f412, stm32f413, stm32f423))]
             external_i2s_clock: None,
             pll: None,
             #[cfg(any(stm32f2, all(stm32f4, not(stm32f410)), stm32f7))]
             plli2s: None,
-            #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+            #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
             pllsai: None,
 
-            ahb_pre: AHBPrescaler::DIV1,
-            apb1_pre: APBPrescaler::DIV1,
-            apb2_pre: APBPrescaler::DIV1,
+            ahb_pre: AHBPrescaler::Div1,
+            apb1_pre: APBPrescaler::Div1,
+            apb2_pre: APBPrescaler::Div1,
 
             #[cfg(dsihost)]
             dsi: None,
+
+            #[cfg(all(any(stm32f4, stm32f7), ltdc))]
+            lcd_div: None,
 
             ls: crate::rcc::LsConfig::new(),
 
@@ -157,7 +166,7 @@ pub(crate) unsafe fn init(config: Config) {
     // TODO: check real clock speed before set VOS
     #[cfg(any(stm32f4, stm32f7))]
     if config.pll.is_some() {
-        PWR.cr1().modify(|w| w.set_vos(crate::pac::pwr::vals::Vos::SCALE1));
+        PWR.cr1().modify(|w| w.set_vos(crate::pac::pwr::vals::Vos::Scale1));
     }
 
     // always enable overdrive for now. Make it configurable in the future.
@@ -175,8 +184,8 @@ pub(crate) unsafe fn init(config: Config) {
     while !RCC.cr().read().hsirdy() {}
 
     // Use the HSI clock as system clock during the actual clock setup
-    RCC.cfgr().modify(|w| w.set_sw(Sysclk::HSI));
-    while RCC.cfgr().read().sws() != Sysclk::HSI {}
+    RCC.cfgr().modify(|w| w.set_sw(Sysclk::Hsi));
+    while RCC.cfgr().read().sws() != Sysclk::Hsi {}
 
     // Configure HSI
     let hsi = match config.hsi {
@@ -203,6 +212,21 @@ pub(crate) unsafe fn init(config: Config) {
         }
     };
 
+    #[cfg(all(any(stm32f4, stm32f7), ltdc))]
+    {
+        if let Some(lcd_div) = config.lcd_div {
+            use stm32_metapac::rcc::vals::Pllsaidivr;
+
+            #[cfg(stm32f4)]
+            RCC.dckcfgr()
+                .modify(|w| w.set_pllsaidivr(Pllsaidivr::from_bits(lcd_div as u8)));
+
+            #[cfg(stm32f7)]
+            RCC.dckcfgr1()
+                .modify(|w| w.set_pllsaidivr(Pllsaidivr::from_bits(lcd_div as u8)));
+        }
+    }
+
     // Configure PLLs.
     let pll_input = PllInput {
         hse,
@@ -226,7 +250,7 @@ pub(crate) unsafe fn init(config: Config) {
         },
         |c| init_pll(PllInstance::Plli2s, Some(c), &pll_input),
     );
-    #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+    #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
     let pllsai = config.pllsai.map_or_else(
         || {
             pll_enable(PllInstance::Pllsai, false);
@@ -237,9 +261,9 @@ pub(crate) unsafe fn init(config: Config) {
 
     // Configure sysclk
     let sys = match config.sys {
-        Sysclk::HSI => unwrap!(hsi),
-        Sysclk::HSE => unwrap!(hse),
-        Sysclk::PLL1_P => unwrap!(pll.p),
+        Sysclk::Hsi => unwrap!(hsi),
+        Sysclk::Hse => unwrap!(hse),
+        Sysclk::Pll1P => unwrap!(pll.p),
         _ => unreachable!(),
     };
 
@@ -256,30 +280,30 @@ pub(crate) unsafe fn init(config: Config) {
 
     #[cfg(stm32f2)]
     let latency = match (config.voltage, hclk.0) {
-        (VoltageScale::Range3, ..=16_000_000) => Latency::WS0,
-        (VoltageScale::Range3, ..=32_000_000) => Latency::WS1,
-        (VoltageScale::Range3, ..=48_000_000) => Latency::WS2,
-        (VoltageScale::Range3, ..=64_000_000) => Latency::WS3,
-        (VoltageScale::Range3, ..=80_000_000) => Latency::WS4,
-        (VoltageScale::Range3, ..=96_000_000) => Latency::WS5,
-        (VoltageScale::Range3, ..=112_000_000) => Latency::WS6,
-        (VoltageScale::Range3, ..=120_000_000) => Latency::WS7,
-        (VoltageScale::Range2, ..=18_000_000) => Latency::WS0,
-        (VoltageScale::Range2, ..=36_000_000) => Latency::WS1,
-        (VoltageScale::Range2, ..=54_000_000) => Latency::WS2,
-        (VoltageScale::Range2, ..=72_000_000) => Latency::WS3,
-        (VoltageScale::Range2, ..=90_000_000) => Latency::WS4,
-        (VoltageScale::Range2, ..=108_000_000) => Latency::WS5,
-        (VoltageScale::Range2, ..=120_000_000) => Latency::WS6,
-        (VoltageScale::Range1, ..=24_000_000) => Latency::WS0,
-        (VoltageScale::Range1, ..=48_000_000) => Latency::WS1,
-        (VoltageScale::Range1, ..=72_000_000) => Latency::WS2,
-        (VoltageScale::Range1, ..=96_000_000) => Latency::WS3,
-        (VoltageScale::Range1, ..=120_000_000) => Latency::WS4,
-        (VoltageScale::Range0, ..=30_000_000) => Latency::WS0,
-        (VoltageScale::Range0, ..=60_000_000) => Latency::WS1,
-        (VoltageScale::Range0, ..=90_000_000) => Latency::WS2,
-        (VoltageScale::Range0, ..=120_000_000) => Latency::WS3,
+        (VoltageScale::Range3, ..=16_000_000) => Latency::Ws0,
+        (VoltageScale::Range3, ..=32_000_000) => Latency::Ws1,
+        (VoltageScale::Range3, ..=48_000_000) => Latency::Ws2,
+        (VoltageScale::Range3, ..=64_000_000) => Latency::Ws3,
+        (VoltageScale::Range3, ..=80_000_000) => Latency::Ws4,
+        (VoltageScale::Range3, ..=96_000_000) => Latency::Ws5,
+        (VoltageScale::Range3, ..=112_000_000) => Latency::Ws6,
+        (VoltageScale::Range3, ..=120_000_000) => Latency::Ws7,
+        (VoltageScale::Range2, ..=18_000_000) => Latency::Ws0,
+        (VoltageScale::Range2, ..=36_000_000) => Latency::Ws1,
+        (VoltageScale::Range2, ..=54_000_000) => Latency::Ws2,
+        (VoltageScale::Range2, ..=72_000_000) => Latency::Ws3,
+        (VoltageScale::Range2, ..=90_000_000) => Latency::Ws4,
+        (VoltageScale::Range2, ..=108_000_000) => Latency::Ws5,
+        (VoltageScale::Range2, ..=120_000_000) => Latency::Ws6,
+        (VoltageScale::Range1, ..=24_000_000) => Latency::Ws0,
+        (VoltageScale::Range1, ..=48_000_000) => Latency::Ws1,
+        (VoltageScale::Range1, ..=72_000_000) => Latency::Ws2,
+        (VoltageScale::Range1, ..=96_000_000) => Latency::Ws3,
+        (VoltageScale::Range1, ..=120_000_000) => Latency::Ws4,
+        (VoltageScale::Range0, ..=30_000_000) => Latency::Ws0,
+        (VoltageScale::Range0, ..=60_000_000) => Latency::Ws1,
+        (VoltageScale::Range0, ..=90_000_000) => Latency::Ws2,
+        (VoltageScale::Range0, ..=120_000_000) => Latency::Ws3,
         _ => unreachable!(),
     };
 
@@ -315,8 +339,8 @@ pub(crate) unsafe fn init(config: Config) {
     set_clocks!(
         hsi: hsi,
         hse: hse,
-        lse: None, // TODO
-        lsi: None, // TODO
+        lse: config.ls.lse.map(|l| l.frequency),
+        lsi: config.ls.lsi.then_some(LSI_FREQ),
         sys: Some(sys),
         hclk1: Some(hclk),
         hclk2: Some(hclk),
@@ -336,23 +360,99 @@ pub(crate) unsafe fn init(config: Config) {
         #[cfg(any(stm32f2, all(stm32f4, not(stm32f410)), stm32f7))]
         plli2s1_r: plli2s.r,
 
-        #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+        #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
         pllsai1_p: pllsai.p,
-        #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+        #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
         pllsai1_q: pllsai.q,
-        #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+        #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
         pllsai1_r: pllsai.r,
-
-        // TODO workaround until f4 rcc is fixed in stm32-data
-        #[cfg(not(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7)))]
-        pllsai1_q: None,
 
         #[cfg(dsihost)]
         dsi_phy: config.dsi.map(|config| dsi::configure_pll(hse, config)),
 
         hsi_hse: None,
-        afif: None,
+        i2s_ckin: None,
+        // RTC from HSE / RTCPRE is not supported yet.
+        hse_div_rtcpre: None,
     );
+}
+
+/// The clocks to bring back after Stop.
+///
+/// F4 and F7 wake up on HSI at 16 MHz with HSE and the PLLs off (RM0090 5.3.4, 6.3.1; RM0410
+/// 4.3.5), which runs at 0 wait states at any supply voltage, so the flash latency never needs
+/// raising before Stop. The chips with over-drive also lose it and drop to voltage scale 3 until
+/// the PLL is on (RM0090 5.1.4, RM0410 4.1.6).
+#[cfg(feature = "low-power")]
+#[derive(Clone, Copy)]
+pub(crate) struct StopRestore {
+    cr: crate::pac::rcc::regs::Cr,
+    sw: Sysclk,
+    #[cfg(any(stm32f446, stm32f4x9, stm32f427, stm32f437, stm32f7))]
+    overdrive: bool,
+}
+
+#[cfg(feature = "low-power")]
+impl StopRestore {
+    pub(crate) fn capture() -> Self {
+        Self {
+            cr: RCC.cr().read(),
+            sw: RCC.cfgr().read().sws(),
+            #[cfg(any(stm32f446, stm32f4x9, stm32f427, stm32f437, stm32f7))]
+            overdrive: PWR.cr1().read().odswen(),
+        }
+    }
+
+    pub(crate) fn enter(&self) {}
+
+    pub(crate) fn exit(&self) {
+        let s = self.cr;
+        RCC.cr().modify(|w| w.set_hseon(w.hseon() | s.hseon()));
+        while s.hseon() && !RCC.cr().read().hserdy() {}
+
+        RCC.cr().modify(|w| {
+            w.set_pllon(w.pllon() | s.pllon());
+            #[cfg(not(stm32f410))]
+            w.set_plli2son(w.plli2son() | s.plli2son());
+            #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
+            w.set_pllsaion(w.pllsaion() | s.pllsaion());
+        });
+
+        // Over-drive goes back on once the PLL is on, while still running on HSI (RM0090 5.1.4,
+        // RM0410 4.1.6).
+        #[cfg(any(stm32f446, stm32f4x9, stm32f427, stm32f437, stm32f7))]
+        if self.overdrive && !PWR.cr1().read().odswen() {
+            PWR.cr1().modify(|w| w.set_oden(true));
+            while !PWR.csr1().read().odrdy() {}
+            PWR.cr1().modify(|w| w.set_odswen(true));
+            while !PWR.csr1().read().odswrdy() {}
+        }
+
+        loop {
+            let cr = RCC.cr().read();
+            #[allow(unused_mut)]
+            let mut ready = cr.pllrdy() | !s.pllon();
+            #[cfg(not(stm32f410))]
+            {
+                ready &= cr.plli2srdy() | !s.plli2son();
+            }
+            #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
+            {
+                ready &= cr.pllsairdy() | !s.pllsaion();
+            }
+            if ready {
+                break;
+            }
+        }
+
+        if RCC.cfgr().read().sws() != self.sw {
+            RCC.cfgr().modify(|w| w.set_sw(self.sw));
+            while RCC.cfgr().read().sws() != self.sw {}
+        }
+        if !s.hsion() {
+            RCC.cr().modify(|w| w.set_hsion(false));
+        }
+    }
 }
 
 struct PllInput {
@@ -376,7 +476,7 @@ enum PllInstance {
     Pll,
     #[cfg(any(stm32f2, all(stm32f4, not(stm32f410)), stm32f7))]
     Plli2s,
-    #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+    #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
     Pllsai,
 }
 
@@ -391,12 +491,18 @@ fn pll_enable(instance: PllInstance, enabled: bool) {
             RCC.cr().modify(|w| w.set_plli2son(enabled));
             while RCC.cr().read().plli2srdy() != enabled {}
         }
-        #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+        #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
         PllInstance::Pllsai => {
             RCC.cr().modify(|w| w.set_pllsaion(enabled));
             while RCC.cr().read().pllsairdy() != enabled {}
         }
     }
+}
+
+fn divide_pll_output<D: Prescaler>(num: u64, denom: u64, div: D) -> Hertz {
+    let num = num * u64::from(div.denom());
+    let denom = denom * u64::from(div.num());
+    Hertz(unwrap!((num / denom).try_into()))
 }
 
 fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput) -> PllOutput {
@@ -407,52 +513,40 @@ fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput) -> Pll
 
     #[cfg(not(any(stm32f412, stm32f413, stm32f423)))]
     let pll_src = match input.source {
-        PllSource::HSE => input.hse,
-        PllSource::HSI => input.hsi,
+        PllSource::Hse => input.hse,
+        PllSource::Hsi => input.hsi,
     };
     #[cfg(any(stm32f412, stm32f413, stm32f423))]
     let pll_src = match (input.source, input.external) {
-        (PllSource::HSE, None) => input.hse,
-        (PllSource::HSI, None) => input.hsi,
+        (PllSource::Hse, None) => input.hse,
+        (PllSource::Hsi, None) => input.hsi,
         (_, Some(ext)) => Some(ext),
     };
 
     let pll_src = pll_src.unwrap();
 
     let in_freq = pll_src / pll.prediv;
-    assert!(max::PLL_IN.contains(&in_freq));
-    let vco_freq = in_freq * pll.mul;
-    assert!(max::PLL_VCO.contains(&vco_freq));
+    rcc_assert!(max::PLL_IN.contains(&in_freq));
 
-    // stm32f2 plls are like swiss cheese
-    #[cfg(stm32f2)]
-    match instance {
-        PllInstance::Pll => {
-            assert!(pll.divr.is_none());
-        }
-        PllInstance::Plli2s => {
-            assert!(pll.divp.is_none());
-            assert!(pll.divq.is_none());
-        }
-    }
+    let vco_num = u64::from(pll_src.0) * u64::from(pll.mul.num()) * u64::from(pll.prediv.denom());
+    let vco_denom = u64::from(pll.mul.denom()) * u64::from(pll.prediv.num());
 
-    let p = pll.divp.map(|div| vco_freq / div);
-    let q = pll.divq.map(|div| vco_freq / div);
-    let r = pll.divr.map(|div| vco_freq / div);
+    let vco_freq = Hertz(unwrap!((vco_num / vco_denom).try_into()));
+    rcc_assert!(max::PLL_VCO.contains(&vco_freq));
 
-    macro_rules! write_fields {
-        ($w:ident) => {
-            $w.set_plln(pll.mul);
-            if let Some(divp) = pll.divp {
-                $w.set_pllp(divp);
+    let p = pll.divp.map(|div| divide_pll_output(vco_num, vco_denom, div));
+    let q = pll.divq.map(|div| divide_pll_output(vco_num, vco_denom, div));
+    let r = pll.divr.map(|div| divide_pll_output(vco_num, vco_denom, div));
+
+    // Which of the P/Q/R outputs exist depends on the PLL and the chip line.
+    macro_rules! set_output {
+        ($w:ident, $div:expr, $set:ident, $cfg:meta) => {
+            #[cfg($cfg)]
+            if let Some(div) = $div {
+                $w.$set(div);
             }
-            if let Some(divq) = pll.divq {
-                $w.set_pllq(divq);
-            }
-            #[cfg(any(stm32f4, stm32f7))]
-            if let Some(divr) = pll.divr {
-                $w.set_pllr(divr);
-            }
+            #[cfg(not($cfg))]
+            assert!($div.is_none());
         };
     }
 
@@ -460,32 +554,49 @@ fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput) -> Pll
         PllInstance::Pll => RCC.pllcfgr().write(|w| {
             w.set_pllm(pll.prediv);
             w.set_pllsrc(input.source);
-            write_fields!(w);
+            w.set_plln(pll.mul);
+            set_output!(w, pll.divp, set_pllp, all());
+            set_output!(w, pll.divq, set_pllq, all());
+            set_output!(
+                w,
+                pll.divr,
+                set_pllr,
+                any(rcc_f4_f429, rcc_f4_f446, rcc_f4_f413, stm32f7)
+            );
         }),
         #[cfg(any(all(stm32f4, not(stm32f410)), stm32f7))]
         PllInstance::Plli2s => RCC.plli2scfgr().write(|w| {
-            #[cfg(any(stm32f411, stm32f412, stm32f413, stm32f423, stm32f446))]
+            #[cfg(any(stm32f411, rcc_f4_f446, rcc_f4_f413))]
             w.set_pllm(pll.prediv);
-            #[cfg(any(stm32f412, stm32f413, stm32f423))]
+            #[cfg(rcc_f4_f413)]
             {
                 let plli2ssource = match input.external {
-                    Some(_) => Plli2sSource::EXTERNAL,
-                    None => Plli2sSource::HSE_HSI,
+                    Some(_) => Plli2sSource::External,
+                    None => Plli2sSource::HseHsi,
                 };
                 w.set_plli2ssrc(plli2ssource);
             }
-
-            write_fields!(w);
+            w.set_plln(pll.mul);
+            set_output!(w, pll.divp, set_pllp, any(rcc_f4_f446, stm32f7));
+            set_output!(w, pll.divq, set_pllq, not(rcc_f4_f407));
+            set_output!(w, pll.divr, set_pllr, all());
         }),
         #[cfg(stm32f2)]
         PllInstance::Plli2s => RCC.plli2scfgr().write(|w| {
-            if let Some(divr) = pll.divr {
-                w.set_pllr(divr);
-            }
+            w.set_plln(pll.mul);
+            set_output!(w, pll.divp, set_pllp, any());
+            set_output!(w, pll.divq, set_pllq, any());
+            set_output!(w, pll.divr, set_pllr, all());
         }),
-        #[cfg(any(stm32f446, stm32f427, stm32f437, stm32f4x9, stm32f7))]
+        #[cfg(any(rcc_f4_f429, rcc_f4_f446, stm32f7))]
         PllInstance::Pllsai => RCC.pllsaicfgr().write(|w| {
-            write_fields!(w);
+            // F446 has a dedicated PLLSAI input divider, the others share PLLM.
+            #[cfg(rcc_f4_f446)]
+            w.set_pllm(pll.prediv);
+            w.set_plln(pll.mul);
+            set_output!(w, pll.divp, set_pllp, all());
+            set_output!(w, pll.divq, set_pllq, all());
+            set_output!(w, pll.divr, set_pllr, not(rcc_f4_f446));
         }),
     }
 

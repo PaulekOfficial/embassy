@@ -15,127 +15,68 @@
 #![no_std]
 #![no_main]
 
-use core::cell::RefCell;
-
+use bt_hci::event::Event;
+use bt_hci::event::le::LeEvent;
 use defmt::*;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_stm32::aes::{self, Aes};
-use embassy_stm32::mode::Blocking;
-use embassy_stm32::peripherals::{AES, PKA, RNG};
-use embassy_stm32::pka::{self, Pka};
-use embassy_stm32::rcc::{
-    AHB5Prescaler, AHBPrescaler, APBPrescaler, Hse, HsePrescaler, LsConfig, LseConfig, LseDrive, LseMode, PllDiv,
-    PllMul, PllPreDiv, PllSource, RtcClockSource, Sysclk, VoltageScale, mux,
-};
-use embassy_stm32::rng::{self, Rng};
-use embassy_stm32::time::Hertz;
-use embassy_stm32::{Config, bind_interrupts, interrupt};
-use embassy_stm32_wpan::gap::{ParsedAdvData, ScanParams, ScanType};
-use embassy_stm32_wpan::hci::event::EventParams;
-use embassy_stm32_wpan::{Ble, ble_runner, run_radio_high_isr, run_radio_sw_low_isr};
-use embassy_sync::blocking_mutex::Mutex;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
+use embassy_stm32::{Config, bind_interrupts, rcc};
+use embassy_stm32_wpan::bluetooth::gap::types::OwnAddressType;
+use embassy_stm32_wpan::bluetooth::gap::{ParsedAdvData, ScanParams, ScanType};
+use embassy_stm32_wpan::bluetooth::gap_init::GapInitParams;
+use embassy_stm32_wpan::bluetooth::{BleEvent, EventBuffer, HCI};
+use embassy_stm32_wpan::{HighInterruptHandler, LowInterruptHandler, Platform, new_platform};
+use panic_probe as _;
+use stm32wb_hci::aci::flags::Role;
+use stm32wb_hci::aci::values::AddressType;
+
+// ---- Test configuration ----
+const ADDR_TYPE: OwnAddressType = OwnAddressType::StaticRandom;
 
 bind_interrupts!(struct Irqs {
-    RNG => rng::InterruptHandler<RNG>;
-    AES => aes::InterruptHandler<AES>;
-    PKA => pka::InterruptHandler<PKA>;
+    RADIO => HighInterruptHandler;
+    HASH => LowInterruptHandler;
 });
-
-// RADIO interrupt handler - required for BLE stack operation
-#[interrupt]
-unsafe fn RADIO() {
-    unsafe { run_radio_high_isr() };
-}
-
-// HASH interrupt handler - used as software low-priority interrupt for BLE
-#[interrupt]
-unsafe fn HASH() {
-    unsafe { run_radio_sw_low_isr() };
-}
 
 /// BLE runner task - drives the BLE stack sequencer
 #[embassy_executor::task]
-async fn ble_runner_task() {
-    ble_runner().await
+async fn ble_runner_task(platform: &'static Platform) {
+    platform.run_ble().await
 }
 
 #[embassy_executor::main]
 async fn main(spawner: Spawner) {
     let mut config = Config::default();
+    config.rcc = rcc::Config::new_wpan();
 
-    // Enable HSE (32 MHz external crystal) - REQUIRED for BLE radio
-    config.rcc.hse = Some(Hse {
-        prescaler: HsePrescaler::DIV1,
-    });
-
-    // Enable LSE (32.768 kHz external crystal) - REQUIRED for BLE radio sleep timer
-    config.rcc.ls = LsConfig {
-        rtc: RtcClockSource::LSE,
-        lsi: false,
-        lse: Some(LseConfig {
-            frequency: Hertz(32_768),
-            mode: LseMode::Oscillator(LseDrive::MediumLow),
-            peripherals_clocked: true,
-        }),
-    };
-
-    // Configure PLL1 (required on WBA)
-    config.rcc.pll1 = Some(embassy_stm32::rcc::Pll {
-        source: PllSource::HSI,
-        prediv: PllPreDiv::DIV1,
-        mul: PllMul::MUL30,
-        divr: Some(PllDiv::DIV5),
-        divq: None,
-        divp: Some(PllDiv::DIV30),
-        frac: Some(0),
-    });
-
-    config.rcc.ahb_pre = AHBPrescaler::DIV1;
-    config.rcc.apb1_pre = APBPrescaler::DIV1;
-    config.rcc.apb2_pre = APBPrescaler::DIV1;
-    config.rcc.apb7_pre = APBPrescaler::DIV1;
-    config.rcc.ahb5_pre = AHB5Prescaler::DIV4;
-    config.rcc.voltage_scale = VoltageScale::RANGE1;
-    config.rcc.sys = Sysclk::PLL1_R;
-    config.rcc.mux.rngsel = mux::Rngsel::HSI;
-
-    let p = embassy_stm32::init(config);
-
-    // Apply HSE trimming for accurate radio frequency (matching ST's Config_HSE)
-    // and configure radio sleep timer to use LSE
-    {
-        use embassy_stm32::pac::RCC;
-        use embassy_stm32::pac::rcc::vals::Radiostsel;
-        RCC.ecscr1().modify(|w| w.set_hsetrim(0x0C));
-        RCC.bdcr().modify(|w| w.set_radiostsel(Radiostsel::LSE));
-    }
+    let _p = embassy_stm32::init(config);
 
     info!("Embassy STM32WBA6 BLE Scanner Example");
 
     // Initialize hardware peripherals required by BLE stack
-    static RNG_INST: StaticCell<Mutex<CriticalSectionRawMutex, RefCell<Rng<'static, RNG>>>> = StaticCell::new();
-    let rng = RNG_INST.init(Mutex::new(RefCell::new(Rng::new(p.RNG, Irqs))));
+    let (platform, runtime) = new_platform!(8);
 
-    static AES_INST: StaticCell<Mutex<CriticalSectionRawMutex, RefCell<Aes<'static, AES, Blocking>>>> =
-        StaticCell::new();
-    let aes = AES_INST.init(Mutex::new(RefCell::new(Aes::new_blocking(p.AES, Irqs))));
-
-    static PKA_INST: StaticCell<Mutex<CriticalSectionRawMutex, RefCell<Pka<'static, PKA>>>> = StaticCell::new();
-    let pka = PKA_INST.init(Mutex::new(RefCell::new(Pka::new_blocking(p.PKA, Irqs))));
-
-    info!("Hardware peripherals initialized (RNG, AES, PKA)");
-
-    // Initialize BLE stack
-    let mut ble = Ble::new(rng, aes, pka);
-    ble.init().expect("BLE initialization failed");
-    info!("BLE stack initialized");
+    info!("BLE platform initialized");
 
     // Spawn the BLE runner task (required for proper BLE operation)
-    spawner.spawn(ble_runner_task().expect("Failed to spawn BLE runner"));
-    embassy_futures::yield_now().await;
+    spawner.spawn(ble_runner_task(platform).expect("Failed to spawn BLE runner"));
+
+    // Initialize BLE stack in Observer role (required for ACI_GAP_START_OBSERVATION_PROC)
+    let mut ble = match ADDR_TYPE {
+        OwnAddressType::Public => {
+            let gap_params = GapInitParams {
+                role: Role::OBSERVER,
+                bd_addr: [0x01, 0x00, 0x00, 0xE1, 0x80, 0x00],
+                address_type: AddressType::Public,
+                ..GapInitParams::default()
+            };
+            HCI::new_with_gap_params(platform, runtime, Irqs, gap_params).await
+        }
+        _ => HCI::new_with_role(platform, runtime, Irqs, Role::OBSERVER).await,
+    }
+    .expect("BLE initialization failed");
+
+    info!("BLE stack initialized");
 
     // Configure scan parameters
     // Using active scanning to get scan response data (device names)
@@ -147,7 +88,10 @@ async fn main(spawner: Spawner) {
 
     // Start scanning
     let mut scanner = ble.scanner();
-    scanner.start(scan_params).expect("Failed to start scanning");
+    scanner
+        .start(ble.controller(), scan_params)
+        .await
+        .expect("Failed to start scanning");
 
     info!("=== BLE Scanning Started ===");
     info!("Looking for nearby devices...");
@@ -156,36 +100,28 @@ async fn main(spawner: Spawner) {
     let mut device_count = 0u32;
 
     // Main event loop - process advertising reports
+    let mut event_buf = EventBuffer::new();
     loop {
-        let event = ble.read_event().await;
+        let event = ble.read_event(&mut event_buf).await;
 
         // Check for advertising reports
-        if let EventParams::LeAdvertisingReport { reports } = &event.params {
-            for report in reports.iter() {
+        if let BleEvent::Core(Event::Le(LeEvent::LeAdvertisingReport(adv))) = &event {
+            for report in adv.reports.iter().flatten() {
                 device_count += 1;
 
                 // Parse the advertising data
-                let parsed = ParsedAdvData::parse(&report.data);
+                let parsed = ParsedAdvData::parse(report.data);
 
                 info!("--- Device #{} ---", device_count);
 
                 // Display device address
-                info!(
-                    "  Address: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} ({})",
-                    report.address.0[5],
-                    report.address.0[4],
-                    report.address.0[3],
-                    report.address.0[2],
-                    report.address.0[1],
-                    report.address.0[0],
-                    address_type_str(report.address_type)
-                );
+                info!("  Address: {}", report.addr);
 
                 // Display RSSI
                 info!("  RSSI: {} dBm", report.rssi);
 
                 // Display event type
-                info!("  Type: {}", adv_event_type_str(report.event_type));
+                info!("  Type: {}", report.event_kind);
 
                 // Display parsed name if available
                 if let Some(name) = parsed.name {
@@ -247,28 +183,6 @@ async fn main(spawner: Spawner) {
                 info!("");
             }
         }
-    }
-}
-
-/// Convert address type to string
-fn address_type_str(addr_type: embassy_stm32_wpan::hci::types::AddressType) -> &'static str {
-    match addr_type {
-        embassy_stm32_wpan::hci::types::AddressType::Public => "Public",
-        embassy_stm32_wpan::hci::types::AddressType::Random => "Random",
-        embassy_stm32_wpan::hci::types::AddressType::PublicIdentity => "Public Identity",
-        embassy_stm32_wpan::hci::types::AddressType::RandomIdentity => "Random Identity",
-    }
-}
-
-/// Convert advertising event type to string
-fn adv_event_type_str(event_type: u8) -> &'static str {
-    match event_type {
-        0x00 => "Connectable Undirected",
-        0x01 => "Connectable Directed",
-        0x02 => "Scannable Undirected",
-        0x03 => "Non-Connectable Undirected",
-        0x04 => "Scan Response",
-        _ => "Unknown",
     }
 }
 

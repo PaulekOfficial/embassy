@@ -20,16 +20,17 @@
 use core::cmp::min;
 
 use defmt::{error, info, warn};
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::mode::Blocking;
-use embassy_stm32::rcc::{IcConfig, Icint, Icsel, XspiClkSrc};
+use embassy_stm32::rcc::{IcConfig, Icint, Icsel, SupplyConfig, XspiClkSrc};
 use embassy_stm32::xspi::{
     AddressSize, ChipSelectHighTime, DummyCycles, FIFOThresholdLevel, Instance, MemorySize, MemoryType, TransferConfig,
     WrapSize, Xspi, XspiWidth,
 };
 use embassy_time::Timer;
-use {defmt_rtt as _, panic_probe as _};
+use panic_probe as _;
 
 const MEMORY_PAGE_SIZE: usize = 256;
 
@@ -37,11 +38,13 @@ const MEMORY_PAGE_SIZE: usize = 256;
 async fn main(_spawner: Spawner) {
     // Configure RCC with IC4 for XSPI2 kernel clock
     let mut config = embassy_stm32::Config::default();
+    // DK uses external SMPS (UM3300 Tab.6); embassy default = internal SMPS hangs init() at VOSRDY.
+    config.rcc.supply_config = SupplyConfig::External;
     config.rcc.ic4 = Some(IcConfig {
-        source: Icsel::PLL2,          // PLL2 in bypass mode = HSI 64 MHz
+        source: Icsel::Pll2,          // PLL2 in bypass mode = HSI 64 MHz
         divider: Icint::from_bits(0), // DIV1 = no division
     });
-    config.rcc.mux.xspi2sel = XspiClkSrc::IC4; // Select IC4 for XSPI2 kernel clock
+    config.rcc.mux.xspi2sel = XspiClkSrc::Ic4; // Select IC4 for XSPI2 kernel clock
     config.rcc.vddio3_1v8 = true;
     let p = embassy_stm32::init(config);
     info!("XSPI Flash Example for STM32N6570-DK");
@@ -61,6 +64,7 @@ async fn main(_spawner: Spawner) {
         chip_select_boundary: 0,
         max_transfer: 0,
         refresh: 0,
+        initialize_manager: true,
     };
 
     // Create XSPI driver for flash (XSPI2, Port P2 pins)

@@ -7,16 +7,18 @@
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use defmt::*;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
-use embassy_rp::adc::{self, Adc, Async, Config, InterruptHandler};
+use embassy_rp::adc::{self, Adc, Config, InterruptHandler};
 use embassy_rp::gpio::Pull;
+use embassy_rp::mode::Async;
 use embassy_rp::peripherals::DMA_CH0;
-use embassy_rp::{bind_interrupts, dma};
+use embassy_rp::{bind_interrupts, dma, mode};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::zerocopy_channel::{Channel, Receiver, Sender};
 use embassy_time::{Duration, Ticker, Timer};
+use panic_probe as _;
 use static_cell::StaticCell;
-use {defmt_rtt as _, panic_probe as _};
 
 type SampleBuffer = [u16; 512];
 
@@ -32,10 +34,10 @@ static MAX: AtomicU16 = AtomicU16::new(0);
 struct AdcParts {
     adc: Adc<'static, Async>,
     pin: adc::Channel<'static>,
-    dma: dma::Channel<'static>,
+    dma: dma::Channel<'static, mode::Async>,
 }
 
-#[embassy_executor::main]
+#[embassy_executor::main(executor = "embassy_rp::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(spawner: Spawner) {
     let p = embassy_rp::init(Default::default());
     info!("Here we go!");
@@ -68,13 +70,16 @@ async fn main(spawner: Spawner) {
 async fn producer(mut sender: Sender<'static, NoopRawMutex, SampleBuffer>, mut adc: AdcParts) {
     loop {
         // Obtain a free buffer from the channel
-        let buf = sender.send().await;
+        let mut buf = sender.send().await;
 
         // Fill it with data
-        adc.adc.read_many(&mut adc.pin, buf, 1, &mut adc.dma).await.unwrap();
+        adc.adc
+            .read_many(&mut adc.pin, &mut *buf, 1, &mut adc.dma)
+            .await
+            .unwrap();
 
         // Notify the channel that the buffer is now ready to be received
-        sender.send_done();
+        buf.send_done();
     }
 }
 
@@ -90,6 +95,6 @@ async fn consumer(mut receiver: Receiver<'static, NoopRawMutex, SampleBuffer>) {
         MAX.store(*max, Ordering::Relaxed);
 
         // Notify the channel that the buffer is now ready to be reused
-        receiver.receive_done();
+        buf.receive_done();
     }
 }

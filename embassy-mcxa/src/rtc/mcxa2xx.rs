@@ -1,15 +1,17 @@
 //! RTC DateTime driver.
 use core::convert::Infallible;
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 
 use embassy_embedded_hal::SetConfig;
 use embassy_hal_internal::{Peri, PeripheralType};
+#[cfg(feature = "embedded-mcu-hal")]
+use embedded_mcu_hal::time::{Datetime, DatetimeClock, DatetimeClockError, DatetimeFields, Month};
 use maitake_sync::WaitCell;
 
 use crate::clocks::{WakeGuard, with_clocks};
 use crate::interrupt::typelevel::{Handler, Interrupt};
 use crate::pac;
-use crate::pac::rtc::vals::{Swr, Tcr, Um};
 
 /// RTC interrupt handler.
 pub struct InterruptHandler<I: Instance> {
@@ -88,27 +90,15 @@ pub struct DateTime {
     pub second: u8,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct Config {
     #[allow(dead_code)]
     wakeup_select: bool,
-    update_mode: Um,
+    update_mode: bool,
     #[allow(dead_code)]
     supervisor_access: bool,
     compensation_interval: u8,
-    compensation_time: Tcr,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            wakeup_select: false,
-            update_mode: Um::UM_0,
-            supervisor_access: false,
-            compensation_interval: 0,
-            compensation_time: Tcr::TCR_0,
-        }
-    }
+    compensation_time: u8,
 }
 
 /// RTC interrupt enable flags
@@ -234,20 +224,44 @@ pub fn convert_seconds_to_datetime(seconds: u32) -> DateTime {
     }
 }
 
-/// Minimal RTC handle for a specific instance I (store the zero-sized token like embassy)
+/// Provides read-only access to the current time, independently of alarm waits.
+///
+/// Created together with [`Rtc`]. Clones can be shared with other tasks without
+/// allowing them to replace an outstanding alarm.
+#[derive(Clone)]
+pub struct RtcTimeProvider<'a> {
+    info: &'static Info,
+    _inst: PhantomData<&'a ()>,
+    _wg: Option<WakeGuard>,
+}
+
+impl RtcTimeProvider<'_> {
+    /// Return the current date and time.
+    pub fn now(&self) -> DateTime {
+        read_datetime(self.info)
+    }
+}
+
+fn read_datetime(info: &Info) -> DateTime {
+    let seconds = info.regs().tsr().read().0;
+    convert_seconds_to_datetime(seconds)
+}
+
+/// Exclusive RTC configuration and alarm handle.
 pub struct Rtc<'a> {
     _inst: core::marker::PhantomData<&'a mut ()>,
     info: &'static Info,
+    _freq: u32,
     _wg: Option<WakeGuard>,
 }
 
 impl<'a> Rtc<'a> {
-    /// Create a new instance of the real time clock.
+    /// Create an exclusive RTC handle and a cloneable, read-only time provider.
     pub fn new<T: Instance>(
         _inst: Peri<'a, T>,
         _irq: impl crate::interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'a,
         config: Config,
-    ) -> Self {
+    ) -> (Self, RtcTimeProvider<'a>) {
         let info = T::info();
 
         // The RTC is NOT gated by the MRCC, but we DO need to make sure the 16k clock
@@ -262,6 +276,7 @@ impl<'a> Rtc<'a> {
         let mut inst = Self {
             info,
             _inst: PhantomData,
+            _freq: clk.frequency,
             _wg: WakeGuard::for_power(&clk.power),
         };
 
@@ -271,16 +286,18 @@ impl<'a> Rtc<'a> {
         T::Interrupt::unpend();
         unsafe { T::Interrupt::enable() };
 
-        Self {
-            _inst: core::marker::PhantomData,
+        let time_provider = RtcTimeProvider {
             info,
-            _wg: WakeGuard::for_power(&clk.power),
-        }
+            _inst: PhantomData,
+            _wg: inst._wg.clone(),
+        };
+
+        (inst, time_provider)
     }
 
     fn set_configuration(&mut self, config: &Config) {
-        self.info.regs().cr().modify(|w| w.set_swr(Swr::SWR_1));
-        self.info.regs().cr().modify(|w| w.set_swr(Swr::SWR_0));
+        self.info.regs().cr().modify(|w| w.set_swr(true));
+        self.info.regs().cr().modify(|w| w.set_swr(false));
         self.info.regs().tsr().write(|w| w.0 = 1);
 
         self.info.regs().cr().modify(|w| w.set_um(config.update_mode));
@@ -300,9 +317,34 @@ impl<'a> Rtc<'a> {
     /// # Note
     ///
     /// The datetime is converted to Unix timestamp and written to the time seconds register.
+    /// The time counter is left running, so the time advances from the moment it is set.
     pub fn set_datetime(&self, datetime: DateTime) {
         let seconds = convert_datetime_to_seconds(&datetime);
+
+        // RM 31.3.2: "The time seconds register and time prescaler register can
+        // be written only when SR[TCE] is clear." Without this the writes below
+        // are silently discarded whenever the counter happens to be running.
+        self.stop();
+
+        // RM 31.3.2: "Always write to the prescaler register before writing to
+        // the seconds register, because the seconds register increments on the
+        // falling edge of bit 14 of the prescaler register." Zeroing the
+        // prescaler also guarantees a full second elapses before TSR first
+        // increments, instead of an arbitrary fraction left over from before.
+        self.info.regs().tpr().write(|w| w.0 = 0);
         self.info.regs().tsr().write(|w| w.0 = seconds);
+
+        // RM 31.3.2: "SR[TIF] is set on POR and software reset and is cleared by
+        // initializing the time seconds register", and the prescaler only
+        // increments while TIF and TOF are clear. The TSR write above cleared
+        // TIF, so the counter can now be enabled.
+        //
+        // Starting here is what makes timekeeping actually run: previously the
+        // only caller of start() was the alarm wait, so the counter
+        // stayed frozen at the value set here until an alarm was armed, and an
+        // alarm at "now + N" then fired N seconds after arming rather than N
+        // seconds after the time was set.
+        self.start();
     }
 
     /// Get the current date and time
@@ -315,8 +357,7 @@ impl<'a> Rtc<'a> {
     ///
     /// Reads the current Unix timestamp from the time seconds register and converts it.
     pub fn get_datetime(&self) -> DateTime {
-        let seconds = self.info.regs().tsr().read().0;
-        convert_seconds_to_datetime(seconds)
+        read_datetime(self.info)
     }
 
     /// Set the alarm date and time
@@ -447,25 +488,31 @@ impl<'a> Rtc<'a> {
         self.info.regs().ier().modify(|w| w.set_taie(false));
     }
 
-    /// Wait for an RTC alarm to trigger.
+    /// Set an RTC alarm and wait for it to trigger.
+    ///
+    /// The RTC is exclusively borrowed until this future completes or is dropped,
+    /// preventing another caller from replacing the alarm. Use [`RtcTimeProvider`]
+    /// to read the clock while waiting, without acquiring the RTC's mutex.
+    /// Dropping the future disables the alarm interrupt.
     ///
     /// # Arguments
     ///
     /// * `alarm` - The date and time when the alarm should trigger
-    ///
-    /// This function will wait until the RTC alarm is triggered.
-    /// If no alarm is scheduled, it will wait indefinitely until one is scheduled and triggered.
     pub async fn wait_for_alarm(&mut self, alarm: DateTime) {
-        let wait = self.info.wait_cell().subscribe().await;
+        let info = self.info;
+        let _cleanup = DropGuard::new(info, |info| {
+            critical_section::with(|_| {
+                info.regs().ier().modify(|w| w.set_taie(false));
+            });
+        });
 
-        self.set_alarm(alarm);
-        self.start();
+        critical_section::with(|_| {
+            self.disable_interrupt(RtcInterruptEnable::RTC_ALARM_INTERRUPT_ENABLE);
+            self.set_alarm(alarm);
+            self.start();
+        });
 
-        // REVISIT: propagate error?
-        let _ = wait.await;
-
-        // Clear the interrupt and disable the alarm after waking up
-        self.disable_interrupt(RtcInterruptEnable::RTC_ALARM_INTERRUPT_ENABLE);
+        let _ = info.wait_cell().wait_for(|| info.regs().sr().read().taf()).await;
     }
 }
 
@@ -475,14 +522,72 @@ impl<'a> Rtc<'a> {
 impl<T: Instance> Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         T::PERF_INT_INCR();
-        let rtc = pac::RTC0;
-        // Check if this is actually a time alarm interrupt
-        let sr = rtc.sr().read();
-        if sr.taf() {
-            rtc.ier().modify(|w| w.set_taie(false));
+        // Include the status read: a higher-priority alarm owner must not cancel
+        // and rearm between sampling the old alarm and disabling its interrupt.
+        let fired = critical_section::with(|_| {
+            let rtc = T::info().regs();
+            if rtc.sr().read().taf() {
+                rtc.ier().modify(|w| w.set_taie(false));
+                true
+            } else {
+                false
+            }
+        });
+        if fired {
             T::PERF_INT_WAKE_INCR();
             T::info().wait_cell().wake();
         }
+    }
+}
+
+#[cfg(feature = "embedded-mcu-hal")]
+impl<'a> DatetimeClock for Rtc<'a> {
+    fn now(&self) -> Result<Datetime, DatetimeClockError> {
+        let dt = self.get_datetime();
+        let month = match dt.month {
+            1 => Month::January,
+            2 => Month::February,
+            3 => Month::March,
+            4 => Month::April,
+            5 => Month::May,
+            6 => Month::June,
+            7 => Month::July,
+            8 => Month::August,
+            9 => Month::September,
+            10 => Month::October,
+            11 => Month::November,
+            12 => Month::December,
+            _ => return Err(DatetimeClockError::UnsupportedDatetime),
+        };
+
+        let fields = DatetimeFields {
+            year: dt.year,
+            month: month,
+            day: dt.day,
+            hour: dt.hour,
+            minute: dt.minute,
+            second: dt.second,
+            nanosecond: 0,
+        };
+
+        Datetime::new(fields).map_err(|_| DatetimeClockError::UnsupportedDatetime)
+    }
+
+    fn set(&mut self, datetime: Datetime) -> Result<(), DatetimeClockError> {
+        let dt = DateTime {
+            year: datetime.year(),
+            month: datetime.month() as u8,
+            day: datetime.day(),
+            hour: datetime.hour(),
+            minute: datetime.minute(),
+            second: datetime.second(),
+        };
+        self.set_datetime(dt);
+        Ok(())
+    }
+
+    fn resolution_hz(&self) -> u32 {
+        self._freq
     }
 }
 

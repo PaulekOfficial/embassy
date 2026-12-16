@@ -59,7 +59,7 @@ async fn main(_spawner: Spawner) -> ! {
     config.min_stop_pause = Duration::from_millis(50);
     // Set the LPTIM1 clock source to LSI & enable for secondary core time driver
     config.rcc.ls.lsi = true;
-    config.rcc.mux.lptim1sel = embassy_stm32::pac::rcc::vals::Lptimsel::LSI;
+    config.rcc.mux.lptim1sel = embassy_stm32::pac::rcc::vals::Lptimsel::Lsi;
     let _p = embassy_stm32::init_primary(config, &SHARED_DATA);
     #[cfg(feature = "defmt-serial")]
     {
@@ -67,7 +67,7 @@ async fn main(_spawner: Spawner) -> ! {
         use embassy_stm32::usart::Uart;
         use static_cell::StaticCell;
         let config = embassy_stm32::usart::Config::default();
-        let uart = Uart::new_blocking(_p.LPUART1, _p.PA3, _p.PA2, config).expect("failed to configure UART!");
+        let uart = Uart::new_blocking(_p.LPUART1, _p.PA2, _p.PA3, config).expect("failed to configure UART!");
         static SERIAL: StaticCell<Uart<'static, Blocking>> = StaticCell::new();
         defmt_serial::defmt_serial(SERIAL.init(uart));
     }

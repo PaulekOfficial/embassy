@@ -1,19 +1,19 @@
 //! [ws2812](https://www.sparkfun.com/categories/tags/ws2812)
 
-use embassy_time::Timer;
-use fixed::types::U24F8;
-use smart_leds::{RGB8, RGBW};
+use embassy_time::{Duration, Timer};
+use smart_leds_trait::{RGB8, RGBW, SmartLedsWriteAsync};
 
 use crate::clocks::clk_sys_freq;
 use crate::pio::{
     Common, Config, FifoJoin, Instance, LoadedProgram, PioPin, ShiftConfig, ShiftDirection, StateMachine,
 };
-use crate::{Peri, dma, interrupt};
+use crate::{Peri, dma, interrupt, mode};
 
 const T1: u8 = 2; // start bit
 const T2: u8 = 5; // data bit
 const T3: u8 = 3; // stop bit
 const CYCLES_PER_BIT: u32 = (T1 + T2 + T3) as u32;
+const RESET_DELAY: Duration = Duration::from_micros(55);
 
 /// Color orders for WS2812B, type RGB8
 pub trait RgbColorOrder {
@@ -99,31 +99,31 @@ impl<'a, PIO: Instance> PioWs2812Program<'a, PIO> {
 
 /// Pio backed RGB ws2812 driver
 /// Const N is the number of ws2812 leds attached to this pin
-pub struct PioWs2812<'d, P: Instance, const S: usize, const N: usize, ORDER>
+pub struct PioWs2812<'d, P: Instance, const S: usize, ORDER>
 where
     ORDER: RgbColorOrder,
 {
-    dma: dma::Channel<'d>,
+    dma: dma::Channel<'d, mode::Async>,
     sm: StateMachine<'d, P, S>,
     _order: core::marker::PhantomData<ORDER>,
 }
 
-impl<'d, P: Instance, const S: usize, const N: usize> PioWs2812<'d, P, S, N, Grb> {
+impl<'d, P: Instance, const S: usize> PioWs2812<'d, P, S, Grb> {
     /// Configure a pio state machine to use the loaded ws2812 program.
     /// Uses the default GRB order.
     pub fn new<D: dma::ChannelInstance>(
         pio: &mut Common<'d, P>,
         sm: StateMachine<'d, P, S>,
+        pin: Peri<'d, impl PioPin>,
         dma: Peri<'d, D>,
         irq: impl interrupt::typelevel::Binding<D::Interrupt, dma::InterruptHandler<D>> + 'd,
-        pin: Peri<'d, impl PioPin>,
         program: &PioWs2812Program<'d, P>,
     ) -> Self {
-        Self::with_color_order(pio, sm, dma, irq, pin, program)
+        Self::with_color_order(pio, sm, pin, dma, irq, program)
     }
 }
 
-impl<'d, P: Instance, const S: usize, const N: usize, ORDER> PioWs2812<'d, P, S, N, ORDER>
+impl<'d, P: Instance, const S: usize, ORDER> PioWs2812<'d, P, S, ORDER>
 where
     ORDER: RgbColorOrder,
 {
@@ -132,9 +132,9 @@ where
     pub fn with_color_order<D: dma::ChannelInstance>(
         pio: &mut Common<'d, P>,
         mut sm: StateMachine<'d, P, S>,
+        pin: Peri<'d, impl PioPin>,
         dma: Peri<'d, D>,
         irq: impl interrupt::typelevel::Binding<D::Interrupt, dma::InterruptHandler<D>> + 'd,
-        pin: Peri<'d, impl PioPin>,
         program: &PioWs2812Program<'d, P>,
     ) -> Self {
         // Setup sm0
@@ -148,10 +148,10 @@ where
         cfg.use_program(&program.prg, &[&out_pin]);
 
         // Clock config, measured in kHz to avoid overflows
-        let clock_freq = U24F8::from_num(clk_sys_freq() / 1000);
-        let ws2812_freq = U24F8::from_num(800);
+        let clock_freq = clk_sys_freq() / 1000;
+        let ws2812_freq = 800;
         let bit_freq = ws2812_freq * CYCLES_PER_BIT;
-        cfg.clock_divider = clock_freq / bit_freq;
+        cfg.clock_divider_x256 = (clock_freq << 8) / bit_freq;
 
         // FIFO config
         cfg.fifo_join = FifoJoin::TxOnly;
@@ -172,7 +172,7 @@ where
     }
 
     /// Write a buffer of [smart_leds::RGB8] to the ws2812 string
-    pub async fn write(&mut self, colors: &[RGB8; N]) {
+    pub async fn write_slice<const N: usize>(&mut self, colors: &[RGB8; N]) {
         // Precompute the word bytes from the colors
         let mut words = [0u32; N];
         for i in 0..N {
@@ -182,38 +182,57 @@ where
         // DMA transfer
         self.sm.tx().dma_push(&mut self.dma, &words, false).await;
 
-        Timer::after_micros(55).await;
+        Timer::after(RESET_DELAY).await;
+    }
+}
+
+impl<'d, P: Instance, const S: usize, ORDER: RgbColorOrder> SmartLedsWriteAsync for PioWs2812<'d, P, S, ORDER> {
+    type Error = core::convert::Infallible;
+
+    type Color = RGB8;
+
+    async fn write<T, I>(&mut self, iterator: T) -> Result<(), Self::Error>
+    where
+        T: IntoIterator<Item = I>,
+        I: Into<Self::Color>,
+    {
+        for color in iterator.into_iter() {
+            let word = ORDER::pack(color.into());
+            self.sm.tx().dma_push(&mut self.dma, &[word], false).await;
+        }
+        Timer::after(RESET_DELAY).await;
+        Ok(())
     }
 }
 
 /// Pio backed RGBW ws2812 driver
 /// This version is intended for ws2812 leds with 4 addressable lights
 /// Const N is the number of ws2812 leds attached to this pin
-pub struct RgbwPioWs2812<'d, P: Instance, const S: usize, const N: usize, ORDER>
+pub struct RgbwPioWs2812<'d, P: Instance, const S: usize, ORDER>
 where
     ORDER: RgbwColorOrder,
 {
-    dma: dma::Channel<'d>,
+    dma: dma::Channel<'d, mode::Async>,
     sm: StateMachine<'d, P, S>,
     _order: core::marker::PhantomData<ORDER>,
 }
 
-impl<'d, P: Instance, const S: usize, const N: usize> RgbwPioWs2812<'d, P, S, N, Grbw> {
+impl<'d, P: Instance, const S: usize> RgbwPioWs2812<'d, P, S, Grbw> {
     /// Configure a pio state machine to use the loaded ws2812 program.
     /// Uses the default GRBW color order
     pub fn new<D: dma::ChannelInstance>(
         pio: &mut Common<'d, P>,
         sm: StateMachine<'d, P, S>,
+        pin: Peri<'d, impl PioPin>,
         dma: Peri<'d, D>,
         irq: impl interrupt::typelevel::Binding<D::Interrupt, dma::InterruptHandler<D>> + 'd,
-        pin: Peri<'d, impl PioPin>,
         program: &PioWs2812Program<'d, P>,
     ) -> Self {
-        Self::with_color_order(pio, sm, dma, irq, pin, program)
+        Self::with_color_order(pio, sm, pin, dma, irq, program)
     }
 }
 
-impl<'d, P: Instance, const S: usize, const N: usize, ORDER> RgbwPioWs2812<'d, P, S, N, ORDER>
+impl<'d, P: Instance, const S: usize, ORDER> RgbwPioWs2812<'d, P, S, ORDER>
 where
     ORDER: RgbwColorOrder,
 {
@@ -222,9 +241,9 @@ where
     pub fn with_color_order<D: dma::ChannelInstance>(
         pio: &mut Common<'d, P>,
         mut sm: StateMachine<'d, P, S>,
+        pin: Peri<'d, impl PioPin>,
         dma: Peri<'d, D>,
         irq: impl interrupt::typelevel::Binding<D::Interrupt, dma::InterruptHandler<D>> + 'd,
-        pin: Peri<'d, impl PioPin>,
         program: &PioWs2812Program<'d, P>,
     ) -> Self {
         // Setup sm0
@@ -238,10 +257,10 @@ where
         cfg.use_program(&program.prg, &[&out_pin]);
 
         // Clock config, measured in kHz to avoid overflows
-        let clock_freq = U24F8::from_num(clk_sys_freq() / 1000);
-        let ws2812_freq = U24F8::from_num(800);
+        let clock_freq = clk_sys_freq() / 1000;
+        let ws2812_freq = 800;
         let bit_freq = ws2812_freq * CYCLES_PER_BIT;
-        cfg.clock_divider = clock_freq / bit_freq;
+        cfg.clock_divider_x256 = (clock_freq << 8) / bit_freq;
 
         // FIFO config
         cfg.fifo_join = FifoJoin::TxOnly;
@@ -262,7 +281,7 @@ where
     }
 
     /// Write a buffer of [smart_leds::RGBW] to the ws2812 string
-    pub async fn write(&mut self, colors: &[RGBW<u8>; N]) {
+    pub async fn write_slice<const N: usize>(&mut self, colors: &[RGBW<u8>; N]) {
         // Precompute the word bytes from the colors
         let mut words = [0u32; N];
         for i in 0..N {
@@ -272,6 +291,25 @@ where
         // DMA transfer
         self.sm.tx().dma_push(&mut self.dma, &words, false).await;
 
-        Timer::after_micros(55).await;
+        Timer::after(RESET_DELAY).await;
+    }
+}
+
+impl<'d, P: Instance, const S: usize, ORDER: RgbwColorOrder> SmartLedsWriteAsync for RgbwPioWs2812<'d, P, S, ORDER> {
+    type Error = core::convert::Infallible;
+
+    type Color = RGBW<u8>;
+
+    async fn write<T, I>(&mut self, iterator: T) -> Result<(), Self::Error>
+    where
+        T: IntoIterator<Item = I>,
+        I: Into<Self::Color>,
+    {
+        for color in iterator.into_iter() {
+            let word = ORDER::pack(color.into());
+            self.sm.tx().dma_push(&mut self.dma, &[word], false).await;
+        }
+        Timer::after(RESET_DELAY).await;
+        Ok(())
     }
 }

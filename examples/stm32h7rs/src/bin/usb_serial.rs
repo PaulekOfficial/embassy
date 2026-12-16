@@ -2,15 +2,16 @@
 #![no_main]
 
 use defmt::{panic, *};
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_stm32::time::Hertz;
 use embassy_stm32::usb::{Driver, Instance};
 use embassy_stm32::{Config, bind_interrupts, peripherals, usb};
 use embassy_usb::Builder;
-use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
+use embassy_usb::class::cdc_acm::device::{CdcAcmClass, Config as CdcAcmConfig, State};
 use embassy_usb::driver::EndpointError;
-use {defmt_rtt as _, panic_probe as _};
+use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
     OTG_HS => usb::InterruptHandler<peripherals::USB_OTG_HS>;
@@ -34,23 +35,24 @@ async fn main(_spawner: Spawner) {
             mode: HseMode::Oscillator,
         });
         config.rcc.pll1 = Some(Pll {
-            source: PllSource::HSE,
-            prediv: PllPreDiv::DIV12,
-            mul: PllMul::MUL300,
-            divp: Some(PllDiv::DIV1), //600 MHz
-            divq: Some(PllDiv::DIV2), // 300 MHz
-            divr: Some(PllDiv::DIV2), // 300 MHz
+            source: PllSource::Hse,
+            prediv: PllPreDiv::Div12,
+            mul: PllMul::Mul300,
+            fracn: None,
+            divp: Some(PllDiv::Div1), //600 MHz
+            divq: Some(PllDiv::Div2), // 300 MHz
+            divr: Some(PllDiv::Div2), // 300 MHz
             divs: None,
             divt: None,
         });
-        config.rcc.sys = Sysclk::PLL1_P; // 600 MHz
-        config.rcc.ahb_pre = AHBPrescaler::DIV2; // 300 MHz
-        config.rcc.apb1_pre = APBPrescaler::DIV2; // 150 MHz
-        config.rcc.apb2_pre = APBPrescaler::DIV2; // 150 MHz
-        config.rcc.apb4_pre = APBPrescaler::DIV2; // 150 MHz
-        config.rcc.apb5_pre = APBPrescaler::DIV2; // 150 MHz
-        config.rcc.voltage_scale = VoltageScale::HIGH;
-        config.rcc.mux.usbphycsel = mux::Usbphycsel::HSE;
+        config.rcc.sys = Sysclk::Pll1P; // 600 MHz
+        config.rcc.ahb_pre = AHBPrescaler::Div2; // 300 MHz
+        config.rcc.apb1_pre = APBPrescaler::Div2; // 150 MHz
+        config.rcc.apb2_pre = APBPrescaler::Div2; // 150 MHz
+        config.rcc.apb4_pre = APBPrescaler::Div2; // 150 MHz
+        config.rcc.apb5_pre = APBPrescaler::Div2; // 150 MHz
+        config.rcc.voltage_scale = VoltageScale::High;
+        config.rcc.mux.usbphycsel = mux::Usbphycsel::Hse;
     }
 
     let p = embassy_stm32::init(config);
@@ -65,7 +67,7 @@ async fn main(_spawner: Spawner) {
     // has to support it or USB won't work at all. See docs on `vbus_detection` for details.
     config.vbus_detection = false;
 
-    let driver = Driver::new_hs(p.USB_OTG_HS, Irqs, p.PM6, p.PM5, &mut ep_out_buffer, config);
+    let driver = Driver::new_hs(p.USB_OTG_HS, p.PM6, p.PM5, Irqs, &mut ep_out_buffer, config);
 
     // Create embassy-usb Config
     let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
@@ -91,7 +93,7 @@ async fn main(_spawner: Spawner) {
     );
 
     // Create classes on the builder.
-    let mut class = CdcAcmClass::new(&mut builder, &mut state, 64);
+    let mut class = CdcAcmClass::new(&mut builder, &mut state, CdcAcmConfig::new());
 
     // Build the builder.
     let mut usb = builder.build();
@@ -120,7 +122,7 @@ impl From<EndpointError> for Disconnected {
     fn from(val: EndpointError) -> Self {
         match val {
             EndpointError::BufferOverflow => panic!("Buffer overflow"),
-            EndpointError::Disabled => Disconnected {},
+            _ => Disconnected {},
         }
     }
 }

@@ -2,19 +2,21 @@
 #![no_main]
 
 use defmt::*;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_stm32::dsihost::{DsiHost, PacketType};
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::ltdc::Ltdc;
 use embassy_stm32::pac::dsihost::regs::{Ier0, Ier1};
-use embassy_stm32::pac::ltdc::vals::{Bf1, Bf2, Depol, Hspol, Imr, Pcpol, Pf, Vspol};
+use embassy_stm32::pac::dsihost::vals::{ColorCoding, ColorMux, NumberOfLanes, PllOutDiv, VideoModeType};
+use embassy_stm32::pac::ltdc::vals::{Bf1, Bf2, Depol, Hspol, Pcpol, Pf, Vspol};
 use embassy_stm32::pac::{DSIHOST, LTDC};
 use embassy_stm32::rcc::{
     AHBPrescaler, APBPrescaler, Hse, HseMode, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv, PllRDiv, PllSource, Sysclk,
 };
 use embassy_stm32::time::mhz;
 use embassy_time::{Duration, Timer, block_for};
-use {defmt_rtt as _, panic_probe as _};
+use panic_probe as _;
 
 enum _Orientation {
     Landscape,
@@ -35,33 +37,33 @@ static FERRIS_IMAGE: &[u8; 1536000] = include_bytes!("ferris.bin");
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let mut config = embassy_stm32::Config::default();
-    config.rcc.sys = Sysclk::PLL1_P;
-    config.rcc.ahb_pre = AHBPrescaler::DIV1;
-    config.rcc.apb1_pre = APBPrescaler::DIV4;
-    config.rcc.apb2_pre = APBPrescaler::DIV2;
+    config.rcc.sys = Sysclk::Pll1P;
+    config.rcc.ahb_pre = AHBPrescaler::Div1;
+    config.rcc.apb1_pre = APBPrescaler::Div4;
+    config.rcc.apb2_pre = APBPrescaler::Div2;
 
     // HSE is on and ready
     config.rcc.hse = Some(Hse {
         freq: mhz(8),
         mode: HseMode::Oscillator,
     });
-    config.rcc.pll_src = PllSource::HSE;
+    config.rcc.pll_src = PllSource::Hse;
 
     config.rcc.pll = Some(Pll {
-        prediv: PllPreDiv::DIV8, // PLLM
-        mul: PllMul::MUL360,     // PLLN
-        divp: Some(PllPDiv::DIV2),
-        divq: Some(PllQDiv::DIV7), // was DIV4, but STM BSP example uses 7
-        divr: Some(PllRDiv::DIV6),
+        prediv: PllPreDiv::Div8, // PLLM
+        mul: PllMul::Mul360,     // PLLN
+        divp: Some(PllPDiv::Div2),
+        divq: Some(PllQDiv::Div7), // was DIV4, but STM BSP example uses 7
+        divr: Some(PllRDiv::Div6),
     });
 
     // This seems to be working, the values in the RCC.PLLSAICFGR are correct according to the debugger. Also on and ready according to CR
     config.rcc.pllsai = Some(Pll {
-        prediv: PllPreDiv::DIV8,   // Actually ignored
-        mul: PllMul::MUL384,       // PLLN
+        prediv: PllPreDiv::Div8,   // Actually ignored
+        mul: PllMul::Mul384,       // PLLN
         divp: None,                // PLLP
         divq: None,                // PLLQ
-        divr: Some(PllRDiv::DIV7), // PLLR (Sai actually has special clockdiv register)
+        divr: Some(PllRDiv::Div7), // PLLR (Sai actually has special clockdiv register)
     });
 
     let p = embassy_stm32::init(config);
@@ -125,7 +127,7 @@ async fn main(_spawner: Spawner) {
         w.set_pllen(true);
         w.set_ndiv(125); // PLL loop division factor set to 125
         w.set_idf(2); // PLL input divided by 2
-        w.set_odf(0); // PLL output divided by 1
+        w.set_odf(PllOutDiv::from_bits(0)); // PLL output divided by 1
     });
 
     /* 500 MHz / 8 = 62.5 MHz = 62500 kHz */
@@ -165,7 +167,7 @@ async fn main(_spawner: Spawner) {
     });
 
     // Set number of active data lanes to two (lanes 0 and 1)
-    DSIHOST.pconfr().modify(|w| w.set_nl(1));
+    DSIHOST.pconfr().modify(|w| w.set_nl(NumberOfLanes::from_bits(1)));
 
     // Set the DSI clock parameters
 
@@ -239,7 +241,7 @@ async fn main(_spawner: Spawner) {
     DSIHOST.wcfgr().modify(|w| w.set_dsim(false));
 
     /* Configure the video mode transmission type */
-    DSIHOST.vmcr().modify(|w| w.set_vmt(MODE));
+    DSIHOST.vmcr().modify(|w| w.set_vmt(VideoModeType::from_bits(MODE)));
 
     /* Configure the video packet size */
     DSIHOST.vpcr().modify(|w| w.set_vpsize(PACKET_SIZE));
@@ -261,10 +263,14 @@ async fn main(_spawner: Spawner) {
     });
 
     /* Select the color coding for the host */
-    DSIHOST.lcolcr().modify(|w| w.set_colc(COLOR_CODING));
+    DSIHOST
+        .lcolcr()
+        .modify(|w| w.set_colc(ColorCoding::from_bits(COLOR_CODING)));
 
     /* Select the color coding for the wrapper */
-    DSIHOST.wcfgr().modify(|w| w.set_colmux(COLOR_CODING));
+    DSIHOST
+        .wcfgr()
+        .modify(|w| w.set_colmux(ColorMux::from_bits(COLOR_CODING)));
 
     /* Set the Horizontal Synchronization Active (HSA) in lane byte clock cycles */
     DSIHOST.vhsacr().modify(|w| w.set_hsa(HORIZONTAL_SYNC_ACTIVE));
@@ -363,20 +369,20 @@ async fn main(_spawner: Spawner) {
     const _PCPOLARITY: bool = false; // LTDC_PCPOLARITY_IPC == 0
 
     const LTDC_DE_POLARITY: Depol = if !DE_POLARITY {
-        Depol::ACTIVE_LOW
+        Depol::ActiveLow
     } else {
-        Depol::ACTIVE_HIGH
+        Depol::ActiveHigh
     };
     const LTDC_VS_POLARITY: Vspol = if !VS_POLARITY {
-        Vspol::ACTIVE_HIGH
+        Vspol::ActiveHigh
     } else {
-        Vspol::ACTIVE_LOW
+        Vspol::ActiveLow
     };
 
     const LTDC_HS_POLARITY: Hspol = if !HS_POLARITY {
-        Hspol::ACTIVE_HIGH
+        Hspol::ActiveHigh
     } else {
-        Hspol::ACTIVE_LOW
+        Hspol::ActiveLow
     };
 
     /* Timing Configuration */
@@ -397,7 +403,7 @@ async fn main(_spawner: Spawner) {
         w.set_hspol(LTDC_HS_POLARITY);
         w.set_vspol(LTDC_VS_POLARITY);
         w.set_depol(LTDC_DE_POLARITY);
-        w.set_pcpol(Pcpol::RISING_EDGE);
+        w.set_pcpol(Pcpol::RisingEdge);
     });
 
     // Set Synchronization size
@@ -521,7 +527,7 @@ async fn main(_spawner: Spawner) {
     const WINDOW_X1: u16 = LCD_X_SIZE; // 480 for ferris
     const WINDOW_Y0: u16 = 0;
     const WINDOW_Y1: u16 = LCD_Y_SIZE; // 800 for ferris
-    const PIXEL_FORMAT: Pf = Pf::ARGB8888;
+    const PIXEL_FORMAT: Pf = Pf::Argb8888;
     //const FBStartAdress: u16 = FB_Address;
     const ALPHA: u8 = 255;
     const ALPHA0: u8 = 0;
@@ -532,9 +538,9 @@ async fn main(_spawner: Spawner) {
     const IMAGE_HEIGHT: u16 = LCD_Y_SIZE; // 800 for ferris
 
     const PIXEL_SIZE: u8 = match PIXEL_FORMAT {
-        Pf::ARGB8888 => 4,
-        Pf::RGB888 => 3,
-        Pf::ARGB4444 | Pf::RGB565 | Pf::ARGB1555 | Pf::AL88 => 2,
+        Pf::Argb8888 => 4,
+        Pf::Rgb888 => 3,
+        Pf::Argb4444 | Pf::Rgb565 | Pf::Argb1555 | Pf::Al88 => 2,
         _ => 1,
     };
 
@@ -566,8 +572,8 @@ async fn main(_spawner: Spawner) {
 
     // Specifies the blending factors
     LTDC.layer(0).bfcr().write(|w| {
-        w.set_bf1(Bf1::CONSTANT);
-        w.set_bf2(Bf2::CONSTANT);
+        w.set_bf1(Bf1::Constant);
+        w.set_bf2(Bf2::Constant);
     });
 
     // Configure the color frame buffer start address
@@ -588,7 +594,7 @@ async fn main(_spawner: Spawner) {
     LTDC.layer(0).cr().modify(|w| w.set_len(true));
 
     //LTDC->SRCR = LTDC_SRCR_IMR;
-    LTDC.srcr().modify(|w| w.set_imr(Imr::RELOAD));
+    LTDC.srcr().modify(|w| w.set_imr(true));
 
     block_for(Duration::from_millis(5000));
 

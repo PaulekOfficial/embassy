@@ -1,90 +1,67 @@
 //! Fixed-frequency bridge converter driver.
-//!
-//! Our implementation of the bridge converter uses a single channel and three compare registers,
-//! allowing implementation of a synchronous buck or boost converter in continuous or discontinuous
-//! conduction mode.
-//!
-//! It is important to remember that in synchronous topologies, energy can flow in reverse during
-//! light loading conditions, and that the low-side switch must be active for a short time to drive
-//! a bootstrapped high-side switch.
-use stm32_hrtim::compare_register::HrCompareRegister;
-use stm32_hrtim::control::{HrPwmControl, HrPwmCtrl};
-use stm32_hrtim::output::{HrOutput, Output1Pin, Output2Pin};
-use stm32_hrtim::timer::{HrTim, HrTimer};
-use stm32_hrtim::{HrParts, HrPwmAdvExt, HrPwmBuilder, HrtimPrescaler, PreloadSource, capture};
 
-use crate::hrtim::HrPwmBuilderExt;
-use crate::peripherals::HRTIM1;
-use crate::rcc::SealedRccPeripheral;
+use super::{Instance, TimingUnit};
+use crate::hrtim::hrtim::Common;
+use crate::hrtim::timing_unit::{self, CountingMode, OperatingMode, UpdateSource};
+use crate::hrtim::{CompareRegister, CrossbarTriggerSource, HrPin1, HrPin2, Output, SubTimer, TimingUnitInstance};
 use crate::time::Hertz;
 
 /// Fixed-frequency bridge converter driver.
-pub struct BridgeConverter<TIM, PSCL> {
-    timer: HrParts<TIM, PSCL>,
+///
+/// Our implementation of the bridge converter uses a single channel and three compare registers,
+/// allowing implementation of a synchronous buck or boost converter in continuous or discontinuous
+/// conduction mode.
+///
+/// It is important to remember that in synchronous topologies, energy can flow in reverse during
+/// light loading conditions, and that the low-side switch must be active for a short time to drive
+/// a bootstrapped high-side switch.
+pub struct BridgeConverter<'d, H: Instance> {
+    ch: TimingUnit<'d, H>,
     dead_time: u16,
     primary_duty: u16,
     min_secondary_duty: u16,
     max_secondary_duty: u16,
 }
 
-impl<TIM: HrPwmAdvExt, PSCL: HrtimPrescaler> BridgeConverter<TIM, PSCL>
-where
-    TIM: stm32_hrtim::timer::InstanceX + HrPwmAdvExt<PreloadSource = PreloadSource>,
-    HrTim<TIM, PSCL, capture::NoDma, capture::NoDma>: HrTimer,
-{
+impl<'d, H: Instance> BridgeConverter<'d, H> {
     /// Create a new HRTIM bridge converter driver.
-    pub fn new<P1, P2>(
-        timer: TIM,
-        pin1: P1,
-        pin2: P2,
+    pub fn new<T: TimingUnitInstance>(
+        ch: SubTimer<'d, H, T>,
+        pin1: Option<HrPin1<'d, H, T>>,
+        pin2: Option<HrPin2<'d, H, T>>,
         frequency: Hertz,
-        prescaler: PSCL,
-        hr_control: &mut HrPwmControl,
-    ) -> Self
-    where
-        P1: Output1Pin<TIM>,
-        P2: Output2Pin<TIM>,
-        HrPwmBuilder<TIM, PSCL, PreloadSource, P1, P2>: HrPwmBuilderExt<TIM, PSCL, P1, P2>,
-    {
-        let f = frequency.0;
+    ) -> Self {
+        let config = {
+            let mut cfg = timing_unit::Config::default();
+            cfg.counting_mode = CountingMode::Up;
+            cfg.operating_mode = OperatingMode::Continuous;
+            cfg.update_source = UpdateSource::RepetitionCounter;
+            cfg
+        };
+        let mut ch = TimingUnit::new(ch, pin1, pin2, config);
 
-        let timer_f = HRTIM1::frequency().0;
-
-        let psc_min = (timer_f / f) / (u16::MAX as u32 / 32);
-        let psc = PSCL::VALUE as u32;
-        assert!(
-            psc >= psc_min,
-            "Prescaler set too low to be able to reach target frequency"
-        );
-
-        let timer_f = 32 * (timer_f / psc);
-        let per: u16 = (timer_f / f) as u16;
-
-        let mut timer = timer
-            .pwm_advanced(pin1, pin2)
-            .prescaler(prescaler)
-            .period(per)
-            .preload(PreloadSource::OnRepetitionUpdate)
-            .finalize(hr_control);
+        // Enable timer outputs
+        ch.set_frequency(frequency);
+        ch.enable_outputs();
 
         // The dead-time generation unit cannot be used because it forces the other output
         // to be completely complementary to the first output, which restricts certain waveforms
         // Therefore, software-implemented dead time must be used when setting the duty cycles
 
         // Set output 1 to active on a period event
-        timer.out1.enable_set_event(&timer.timer);
+        ch.enable_set_src(Output::One, CrossbarTriggerSource::Period);
 
         // Set output 1 to inactive on a compare 1 event
-        timer.out1.enable_rst_event(&timer.cr1);
+        ch.enable_rst_src(Output::One, CrossbarTriggerSource::Cmp1);
 
         // Set output 2 to active on a compare 2 event
-        timer.out2.enable_set_event(&timer.cr2);
+        ch.enable_set_src(Output::Two, CrossbarTriggerSource::Cmp2);
 
         // Set output 2 to inactive on a compare 3 event
-        timer.out2.enable_rst_event(&timer.cr3);
+        ch.enable_rst_src(Output::Two, CrossbarTriggerSource::Cmp3);
 
         Self {
-            timer,
+            ch,
             dead_time: 0,
             primary_duty: 0,
             min_secondary_duty: 0,
@@ -93,19 +70,18 @@ where
     }
 
     /// Start HRTIM.
-    pub fn start(&mut self, hr_control: &mut HrPwmCtrl) {
-        self.timer.timer.start(hr_control);
+    pub fn start(&mut self, common: &mut Common<'d, H>) {
+        self.ch.start(common);
     }
 
     /// Stop HRTIM.
-    pub fn stop(&mut self, hr_control: &mut HrPwmCtrl) {
-        self.timer.timer.stop(hr_control);
+    pub fn stop(&mut self, common: &mut Common<'d, H>) {
+        self.ch.stop(common);
     }
 
-    /*
     /// Enable burst mode.
     pub fn enable_burst_mode(&mut self) {
-        T::regs().tim(C::raw()).outr().modify(|w| {
+        H::regs().tim(self.ch.index()).outr().modify(|w| {
             // Enable Burst Mode
             w.set_idlem(0, true);
             w.set_idlem(1, true);
@@ -118,17 +94,18 @@ where
 
     /// Disable burst mode.
     pub fn disable_burst_mode(&mut self) {
-        T::regs().tim(C::raw()).outr().modify(|w| {
+        H::regs().tim(self.ch.index()).outr().modify(|w| {
             // Disable Burst Mode
             w.set_idlem(0, false);
             w.set_idlem(1, false);
         })
-    }*/
+    }
 
     fn update_primary_duty_or_dead_time(&mut self) {
         self.min_secondary_duty = self.primary_duty + self.dead_time;
-        self.timer.cr1.set_duty(self.primary_duty);
-        self.timer.cr2.set_duty(self.min_secondary_duty);
+
+        self.ch.set_compare(CompareRegister::Cmp1, self.primary_duty);
+        self.ch.set_compare(CompareRegister::Cmp2, self.min_secondary_duty);
     }
 
     /// Set the dead time as a proportion of the maximum compare value
@@ -140,7 +117,7 @@ where
 
     /// Get the maximum compare value of a duty cycle
     pub fn get_max_compare_value(&mut self) -> u16 {
-        self.timer.timer.get_period()
+        self.ch.get_max_compare_value()
     }
 
     /// The primary duty is the period in which the primary switch is active
@@ -165,6 +142,6 @@ where
             secondary_duty
         };
 
-        self.timer.cr3.set_duty(secondary_duty);
+        self.ch.set_compare(CompareRegister::Cmp3, secondary_duty);
     }
 }

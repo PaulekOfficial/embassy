@@ -43,14 +43,14 @@ pub enum MSIRange {
 impl From<MSIRange> for Msisdiv {
     fn from(range: MSIRange) -> Self {
         match range {
-            MSIRange::RANGE0_96MHZ => Msisdiv::DIV1,
-            MSIRange::RANGE1_48MHZ => Msisdiv::DIV2,
-            MSIRange::RANGE2_24MHZ => Msisdiv::DIV4,
-            MSIRange::RANGE3_12MHZ => Msisdiv::DIV8,
-            MSIRange::RANGE4_24MHZ => Msisdiv::DIV1,
-            MSIRange::RANGE5_12MHZ => Msisdiv::DIV2,
-            MSIRange::RANGE6_6MHZ => Msisdiv::DIV4,
-            MSIRange::RANGE7_3MHZ => Msisdiv::DIV8,
+            MSIRange::RANGE0_96MHZ => Msisdiv::Div1,
+            MSIRange::RANGE1_48MHZ => Msisdiv::Div2,
+            MSIRange::RANGE2_24MHZ => Msisdiv::Div4,
+            MSIRange::RANGE3_12MHZ => Msisdiv::Div8,
+            MSIRange::RANGE4_24MHZ => Msisdiv::Div1,
+            MSIRange::RANGE5_12MHZ => Msisdiv::Div2,
+            MSIRange::RANGE6_6MHZ => Msisdiv::Div4,
+            MSIRange::RANGE7_3MHZ => Msisdiv::Div8,
         }
     }
 }
@@ -58,14 +58,14 @@ impl From<MSIRange> for Msisdiv {
 impl From<MSIRange> for Msikdiv {
     fn from(range: MSIRange) -> Self {
         match range {
-            MSIRange::RANGE0_96MHZ => Msikdiv::DIV1,
-            MSIRange::RANGE1_48MHZ => Msikdiv::DIV2,
-            MSIRange::RANGE2_24MHZ => Msikdiv::DIV4,
-            MSIRange::RANGE3_12MHZ => Msikdiv::DIV8,
-            MSIRange::RANGE4_24MHZ => Msikdiv::DIV1,
-            MSIRange::RANGE5_12MHZ => Msikdiv::DIV2,
-            MSIRange::RANGE6_6MHZ => Msikdiv::DIV4,
-            MSIRange::RANGE7_3MHZ => Msikdiv::DIV8,
+            MSIRange::RANGE0_96MHZ => Msikdiv::Div1,
+            MSIRange::RANGE1_48MHZ => Msikdiv::Div2,
+            MSIRange::RANGE2_24MHZ => Msikdiv::Div4,
+            MSIRange::RANGE3_12MHZ => Msikdiv::Div8,
+            MSIRange::RANGE4_24MHZ => Msikdiv::Div1,
+            MSIRange::RANGE5_12MHZ => Msikdiv::Div2,
+            MSIRange::RANGE6_6MHZ => Msikdiv::Div4,
+            MSIRange::RANGE7_3MHZ => Msikdiv::Div8,
         }
     }
 }
@@ -164,11 +164,11 @@ impl Config {
             hse: None,
             hsi: false,
             hsi48: Some(crate::rcc::Hsi48Config::new()),
-            sys: Sysclk::MSIS,
-            ahb_pre: AHBPrescaler::DIV1,
-            apb1_pre: APBPrescaler::DIV1,
-            apb2_pre: APBPrescaler::DIV1,
-            apb3_pre: APBPrescaler::DIV1,
+            sys: Sysclk::Msis,
+            ahb_pre: AHBPrescaler::Div1,
+            apb1_pre: APBPrescaler::Div1,
+            apb2_pre: APBPrescaler::Div1,
+            apb3_pre: APBPrescaler::Div1,
             voltage_range: VoltageScale::RANGE1,
             ls: crate::rcc::LsConfig::new(),
             mux: super::mux::ClockMux::default(),
@@ -180,6 +180,134 @@ impl Config {
 impl Default for Config {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Flash wait states for a system clock of `hz` in voltage range `vos` (RM0487 Table 43, LPM=0).
+const fn flash_latency(vos: VoltageScale, hz: u32) -> u8 {
+    match vos {
+        // VOS 1 range VCORE 1.26V - 1.40V
+        VoltageScale::RANGE1 => match hz {
+            ..=32_000_000 => 0,
+            ..=64_000_000 => 1,
+            ..=96_000_000 => 2,
+            _ => 3,
+        },
+        // VOS 2 range VCORE 1.15V - 1.26V
+        VoltageScale::RANGE2 => match hz {
+            ..=16_000_000 => 0,
+            ..=32_000_000 => 1,
+            ..=48_000_000 => 2,
+            _ => 3,
+        },
+    }
+}
+
+/// The clocks to bring back after Stop.
+///
+/// U3 wakes up on MSIS (capped at 48 MHz) or HSI16, as chosen by STOPWUCK, in voltage range 2
+/// except after Stop 0, with HSE, HSI48 and the other oscillators off. The other configuration
+/// registers and the flash latency are kept (RM0487 9.3.3, 10.3). So the latency must cover the
+/// wake-up clock in range 2 before Stop.
+#[cfg(feature = "low-power")]
+#[derive(Clone, Copy)]
+pub(crate) struct StopRestore {
+    cr: crate::pac::rcc::regs::Cr,
+    sw: Sysclk,
+    range1: bool,
+    boost: bool,
+    latency: u8,
+    /// The flash latency the wake-up clock needs in range 2, if higher than `latency`.
+    wake_latency: Option<u8>,
+}
+
+#[cfg(feature = "low-power")]
+impl StopRestore {
+    pub(crate) fn capture() -> Self {
+        let cfgr1 = RCC.cfgr1().read();
+        let wake_hz = match cfgr1.stopwuck() {
+            crate::pac::rcc::vals::Stopwuck::Hsi => HSI_FREQ.0,
+            crate::pac::rcc::vals::Stopwuck::Msis => {
+                let icscr1 = RCC.icscr1().read();
+                let base: u32 = match icscr1.msissel() {
+                    Msissel::Msirc0 => 96_000_000,
+                    Msissel::Msirc1 => 24_000_000,
+                };
+                (base >> icscr1.msisdiv().to_bits()).min(48_000_000)
+            }
+        };
+        let latency = FLASH.acr().read().latency();
+        let wake_latency = flash_latency(VoltageScale::RANGE2, wake_hz);
+        let vosr = PWR.vosr().read();
+        Self {
+            cr: RCC.cr().read(),
+            sw: Sysclk::from_bits(cfgr1.sws().to_bits()),
+            range1: vosr.r1en(),
+            boost: vosr.boosten(),
+            latency,
+            wake_latency: (wake_latency > latency).then_some(wake_latency),
+        }
+    }
+
+    pub(crate) fn enter(&self) {
+        if let Some(latency) = self.wake_latency {
+            FLASH.acr().modify(|w| w.set_latency(latency));
+            while FLASH.acr().read().latency() != latency {}
+        }
+    }
+
+    pub(crate) fn exit(&self) {
+        let s = self.cr;
+        RCC.cr().modify(|w| {
+            w.set_hseon(w.hseon() | s.hseon());
+            w.set_hsion(w.hsion() | s.hsion());
+            w.set_msison(w.msison() | s.msison());
+            w.set_msikon(w.msikon() | s.msikon());
+            w.set_hsi48on(w.hsi48on() | s.hsi48on());
+        });
+        loop {
+            let cr = RCC.cr().read();
+            if (cr.hserdy() | !s.hseon())
+                && (cr.hsirdy() | !s.hsion())
+                && (cr.msisrdy() | !s.msison())
+                && (cr.msikrdy() | !s.msikon())
+                && (cr.hsi48rdy() | !s.hsi48on())
+            {
+                break;
+            }
+        }
+
+        // RM0487 9.3.3: the range enable bits can only change when the current range is ready.
+        if self.range1 && !PWR.vosr().read().r1en() {
+            while !PWR.vosr().read().r2rdy() {}
+            PWR.vosr().modify(|w| {
+                w.set_r1en(true);
+                w.set_r2en(false);
+            });
+            while !PWR.vosr().read().r1rdy() {}
+        }
+        if self.boost && !PWR.vosr().read().boosten() {
+            PWR.vosr().modify(|w| w.set_boosten(true));
+            while !PWR.vosr().read().boostrdy() {}
+        }
+
+        if RCC.cfgr1().read().sws().to_bits() != self.sw.to_bits() {
+            RCC.cfgr1().modify(|w| w.set_sw(self.sw));
+            while RCC.cfgr1().read().sws().to_bits() != self.sw.to_bits() {}
+        }
+
+        if self.wake_latency.is_some() {
+            FLASH.acr().modify(|w| w.set_latency(self.latency));
+            while FLASH.acr().read().latency() != self.latency {}
+        }
+
+        if !s.hsion() || !s.msison() || !s.msikon() {
+            RCC.cr().modify(|w| {
+                w.set_hsion(w.hsion() & s.hsion());
+                w.set_msison(w.msison() & s.msison());
+                w.set_msikon(w.msikon() & s.msikon());
+            });
+        }
     }
 }
 
@@ -264,14 +392,14 @@ pub(crate) unsafe fn init(config: Config) {
 
         // Use MSIRC0 or MSIRC1 depending on requested range.
         let msissel = if msirange_to_hertz(range).0 <= 24_000_000 {
-            Msissel::MSIRC1_24MHZ
+            Msissel::Msirc1
         } else {
-            Msissel::MSIRC0_96MHZ
+            Msissel::Msirc0
         };
         RCC.icscr1().modify(|w| {
             w.set_msissel(msissel);
             w.set_msisdiv(range.into());
-            w.set_msirgsel(Msirgsel::RCC_ICSCR1);
+            w.set_msirgsel(Msirgsel::Icscr1);
         });
         RCC.cr().write(|w| {
             // Out of reset MSIPLLxEN and MSIPLLSEL are 0
@@ -284,11 +412,11 @@ pub(crate) unsafe fn init(config: Config) {
             (lse_calibration_freq, config.auto_calibration.base_mode())
         {
             // Enable the MSIS auto-calibration feature
-            if msissel == Msissel::MSIRC0_96MHZ {
-                RCC.icscr1().modify(|w| w.set_msipll0sel(Msipllsel::LSE));
+            if msissel == Msissel::Msirc0 {
+                RCC.icscr1().modify(|w| w.set_msipll0sel(Msipllsel::Lse));
                 RCC.cr().modify(|w| w.set_msipll0en(true));
             } else {
-                RCC.icscr1().modify(|w| w.set_msipll1sel(Msipllsel::LSE));
+                RCC.icscr1().modify(|w| w.set_msipll1sel(Msipllsel::Lse));
                 RCC.cr().modify(|w| w.set_msipll1en(true));
             }
             calculate_calibrated_msi_frequency(range, freq)
@@ -318,7 +446,7 @@ pub(crate) unsafe fn init(config: Config) {
 
         RCC.icscr1().modify(|w| {
             w.set_msikdiv(range.into());
-            w.set_msirgsel(Msirgsel::RCC_ICSCR1);
+            w.set_msirgsel(Msirgsel::Icscr1);
         });
         RCC.cr().modify(|w| {
             w.set_msikon(true);
@@ -358,7 +486,7 @@ pub(crate) unsafe fn init(config: Config) {
         if config.auto_calibration.is_fast() {
             RCC.cr().modify(|w| {
                 // TODO clean this up to select the correct MSIPLLxFAST bit
-                w.set_msipll0fast(true);
+                w.set_msipll0fast(crate::pac::rcc::vals::Msipllfast::Fast);
                 // w.set_msipllfast(Msipllfast::FAST);
             });
         }
@@ -387,8 +515,8 @@ pub(crate) unsafe fn init(config: Config) {
             w.set_hseon(true);
             w.set_hsebyp(hse.mode != HseMode::Oscillator);
             w.set_hseext(match hse.mode {
-                HseMode::Oscillator | HseMode::Bypass => Hseext::ANALOG,
-                HseMode::BypassDigital => Hseext::DIGITAL,
+                HseMode::Oscillator | HseMode::Bypass => Hseext::Analog,
+                HseMode::BypassDigital => Hseext::Digital,
             });
         });
         while !RCC.cr().read().hserdy() {}
@@ -404,9 +532,9 @@ pub(crate) unsafe fn init(config: Config) {
     // let pll3 = init_pll(PllInstance::Pll3, config.pll3, &pll_input, config.voltage_range);
 
     let sys_clk = match config.sys {
-        Sysclk::HSE => hse.unwrap(),
-        Sysclk::HSI16 => hsi.unwrap(),
-        Sysclk::MSIS => msis.unwrap(),
+        Sysclk::Hse => hse.unwrap(),
+        Sysclk::Hsi => hsi.unwrap(),
+        Sysclk::Msis => msis.unwrap(),
         Sysclk::_RESERVED_3 => unreachable!(),
         // Sysclk:: => pll1.r.unwrap(),
     };
@@ -421,22 +549,7 @@ pub(crate) unsafe fn init(config: Config) {
     // The clock source is ready
     // Calculate and set the flash wait states
     // TODO: add wait states for low power modes
-    let wait_states = match config.voltage_range {
-        // VOS 1 range VCORE 1.26V - 1.40V
-        VoltageScale::RANGE1 => match sys_clk.0 {
-            ..=32_000_000 => 0,
-            ..=64_000_000 => 1,
-            ..=96_000_000 => 2,
-            _ => 3,
-        },
-        // VOS 2 range VCORE 1.15V - 1.26V
-        VoltageScale::RANGE2 => match sys_clk.0 {
-            ..=16_000_000 => 0,
-            ..=32_000_000 => 1,
-            ..=48_000_000 => 2,
-            _ => 3,
-        },
-    };
+    let wait_states = flash_latency(config.voltage_range, sys_clk.0);
     FLASH.acr().modify(|w| {
         w.set_latency(wait_states);
     });
@@ -485,6 +598,7 @@ pub(crate) unsafe fn init(config: Config) {
         pclk2_tim: Some(pclk2_tim),
         msik: msik,
         hsi48: hsi48,
+        sai1: None,
         rtc: rtc,
         lse: lse,
         lsi: lsi,

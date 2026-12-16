@@ -1,8 +1,9 @@
 mod ll_sys_cs;
-mod ll_sys_dp_slp;
+pub(crate) mod ll_sys_dp_slp;
 mod ll_sys_intf;
 mod ll_sys_startup;
 mod ll_version;
 
-#[cfg(feature = "wba_ble")]
-pub use ll_sys_startup::{complete_ble_link_layer_init, init_ble_stack};
+#[cfg(feature = "wba-ble")]
+#[allow(unused_imports)]
+pub use ll_sys_startup::{init_ble_stack, reset_ble_stack};

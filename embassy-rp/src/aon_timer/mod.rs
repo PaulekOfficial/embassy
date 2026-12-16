@@ -122,51 +122,6 @@
 //! timer.set_alarm_after(Duration::from_secs(10)).unwrap();
 //! // Now supports both WFI and DORMANT wake
 //! ```
-//!
-//! # Example - Using DateTime with AON Timer
-//!
-//! ```rust,ignore
-//! use embassy_rp::aon_timer::{AonTimer, Config, DateTime, DayOfWeek};
-//! use embassy_rp::bind_interrupts;
-//!
-//! bind_interrupts!(struct Irqs {
-//!     POWMAN_IRQ_TIMER => embassy_rp::aon_timer::InterruptHandler;
-//! });
-//!
-//! let mut timer = AonTimer::new(p.POWMAN, Irqs, Config::default());
-//!
-//! // Set timer to a specific DateTime (e.g., 2024-06-15 12:30:00 UTC)
-//! let start_time = DateTime {
-//!     year: 2024,
-//!     month: 6,
-//!     day: 15,
-//!     day_of_week: DayOfWeek::Saturday,
-//!     hour: 12,
-//!     minute: 30,
-//!     second: 0,
-//! };
-//! timer.set_datetime(start_time).unwrap();
-//! timer.start();
-//!
-//! // Later, read current DateTime
-//! let current = timer.now_as_datetime().unwrap();
-//! info!("Current time: {}-{:02}-{:02} {:02}:{:02}:{:02}",
-//!       current.year, current.month, current.day,
-//!       current.hour, current.minute, current.second);
-//!
-//! // Set alarm for specific DateTime (1 hour later)
-//! let alarm_time = DateTime {
-//!     year: 2024,
-//!     month: 6,
-//!     day: 15,
-//!     day_of_week: DayOfWeek::Saturday,
-//!     hour: 13,
-//!     minute: 30,
-//!     second: 0,
-//! };
-//! timer.set_alarm_at_datetime(alarm_time).unwrap();
-//! timer.wait_for_alarm().await;
-//! ```
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
@@ -178,7 +133,6 @@ use embassy_hal_internal::interrupt::InterruptExt;
 use embassy_sync::waitqueue::AtomicWaker;
 use embassy_time::Duration;
 
-pub use crate::datetime::{DateTime, DayOfWeek, Error as DateTimeError};
 use crate::{interrupt, pac};
 
 const POWMAN_PASSWORD: u32 = 0x5AFE << 16;
@@ -224,6 +178,7 @@ pub enum AlarmWakeMode {
 
 /// AON Timer configuration
 #[derive(Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Config {
     /// Clock source for the timer
     pub clock_source: ClockSource,
@@ -248,6 +203,7 @@ impl Default for Config {
 
 /// Clock source for the AON Timer
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum ClockSource {
     /// Crystal oscillator (more accurate, requires external crystal)
     Xosc,
@@ -261,8 +217,6 @@ pub enum ClockSource {
 pub enum Error {
     /// The alarm time is in the past
     AlarmInPast,
-    /// DateTime conversion error
-    DateTime(DateTimeError),
 }
 
 /// AON Timer driver
@@ -302,21 +256,17 @@ impl<'d> AonTimer<'d> {
             ClockSource::Xosc => {
                 powman.xosc_freq_khz_int().write(|w| {
                     w.0 = (config.clock_freq_khz & 0xFFFF) | POWMAN_PASSWORD;
-                    *w
                 });
                 powman.xosc_freq_khz_frac().write(|w| {
                     w.0 = POWMAN_PASSWORD;
-                    *w
                 });
             }
             ClockSource::Lposc => {
                 powman.lposc_freq_khz_int().write(|w| {
                     w.0 = (config.clock_freq_khz & 0xFFFF) | POWMAN_PASSWORD;
-                    *w
                 });
                 powman.lposc_freq_khz_frac().write(|w| {
                     w.0 = POWMAN_PASSWORD;
-                    *w
                 });
             }
         }
@@ -342,7 +292,6 @@ impl<'d> AonTimer<'d> {
                 ClockSource::Xosc => w.set_use_xosc(true),
             }
             w.set_run(true);
-            *w
         });
     }
 
@@ -354,7 +303,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_run(false);
-            *w
         });
     }
 
@@ -397,19 +345,15 @@ impl<'d> AonTimer<'d> {
         let powman = pac::POWMAN;
         powman.set_time_15to0().write(|w| {
             w.0 = ((value_ms & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.set_time_31to16().write(|w| {
             w.0 = (((value_ms >> 16) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.set_time_47to32().write(|w| {
             w.0 = (((value_ms >> 32) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.set_time_63to48().write(|w| {
             w.0 = (((value_ms >> 48) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
     }
 
@@ -477,19 +421,15 @@ impl<'d> AonTimer<'d> {
         let powman = pac::POWMAN;
         powman.alarm_time_15to0().write(|w| {
             w.0 = ((value & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.alarm_time_31to16().write(|w| {
             w.0 = (((value >> 16) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.alarm_time_47to32().write(|w| {
             w.0 = (((value >> 32) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
         powman.alarm_time_63to48().write(|w| {
             w.0 = (((value >> 48) & 0xFFFF) as u32) | POWMAN_PASSWORD;
-            *w
         });
     }
 
@@ -505,7 +445,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_alarm(true); // Write 1 to clear
-            *w
         });
     }
 
@@ -515,7 +454,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_alarm_enab(false);
-            *w
         });
     }
 
@@ -525,7 +463,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_alarm_enab(true);
-            *w
         });
     }
 
@@ -545,7 +482,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_pwrup_on_alarm(true);
-            *w
         });
     }
 
@@ -561,7 +497,6 @@ impl<'d> AonTimer<'d> {
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_pwrup_on_alarm(false);
-            *w
         });
     }
 
@@ -613,49 +548,6 @@ impl<'d> AonTimer<'d> {
     /// the time since the counter was last set to 0.
     pub fn elapsed(&self) -> Duration {
         Duration::from_millis(self.now())
-    }
-
-    /// Set the counter from a DateTime (Unix epoch)
-    ///
-    /// # Errors
-    /// Returns error if DateTime is before 1970-01-01.
-    ///
-    /// # Panics
-    /// Panics if timer is running.
-    pub fn set_datetime(&mut self, dt: DateTime) -> Result<(), DateTimeError> {
-        #[cfg(feature = "chrono")]
-        let millis = crate::datetime::timestamp_millis(&dt)?;
-        #[cfg(not(feature = "chrono"))]
-        let millis = dt.timestamp_millis()?;
-
-        self.set_counter(millis);
-        Ok(())
-    }
-
-    /// Get the current counter value as a DateTime (Unix epoch)
-    ///
-    /// # Errors
-    /// Returns error if counter value cannot be represented as valid DateTime.
-    pub fn now_as_datetime(&self) -> Result<DateTime, DateTimeError> {
-        let millis = self.now();
-
-        #[cfg(feature = "chrono")]
-        return crate::datetime::from_timestamp_millis(millis);
-        #[cfg(not(feature = "chrono"))]
-        return DateTime::from_timestamp_millis(millis);
-    }
-
-    /// Set an alarm for a specific DateTime
-    ///
-    /// # Errors
-    /// Returns error if DateTime conversion fails or alarm time is in the past.
-    pub fn set_alarm_at_datetime(&mut self, dt: DateTime) -> Result<(), Error> {
-        #[cfg(feature = "chrono")]
-        let alarm_ms = crate::datetime::timestamp_millis(&dt).map_err(Error::DateTime)?;
-        #[cfg(not(feature = "chrono"))]
-        let alarm_ms = dt.timestamp_millis().map_err(Error::DateTime)?;
-
-        self.set_alarm(alarm_ms)
     }
 
     /// Wait asynchronously for the alarm to fire
@@ -713,7 +605,6 @@ impl interrupt::typelevel::Handler<interrupt::typelevel::POWMAN_IRQ_TIMER> for I
         powman.timer().modify(|w| {
             w.0 = (w.0 & 0x0000FFFF) | POWMAN_PASSWORD;
             w.set_alarm_enab(false);
-            *w
         });
 
         powman.intr().modify(|w| w.set_timer(true));

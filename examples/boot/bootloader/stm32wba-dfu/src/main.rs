@@ -13,7 +13,7 @@ use embassy_stm32::{Config, bind_interrupts, peripherals, usb};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_usb::{Builder, msos};
 use embassy_usb_dfu::consts::DfuAttributes;
-use embassy_usb_dfu::{ResetImmediate, new_state, usb_dfu};
+use embassy_usb_dfu::{Reset, new_state, usb_dfu};
 
 bind_interrupts!(struct Irqs {
     USB_OTG_HS => usb::InterruptHandler<peripherals::USB_OTG_HS>;
@@ -24,11 +24,13 @@ bind_interrupts!(struct Irqs {
 // N.B. update to a custom GUID for your own device!
 const DEVICE_INTERFACE_GUIDS: &[&str] = &["{EAA9A5DC-30BA-44BC-9232-606CDC875321}"];
 
-// This is a randomly generated example key.
-//
-// N.B. Please replace with your own!
-#[cfg(feature = "verify")]
-static PUBLIC_SIGNING_KEY: &[u8; 32] = include_bytes!("../secrets/key.pub.short");
+struct ResetImmediate;
+
+impl Reset for ResetImmediate {
+    fn reset(&self) {
+        cortex_m::peripheral::SCB::sys_reset()
+    }
+}
 
 #[entry]
 fn main() -> ! {
@@ -37,24 +39,24 @@ fn main() -> ! {
     {
         use embassy_stm32::rcc::*;
         config.rcc.pll1 = Some(Pll {
-            source: PllSource::HSI,
-            prediv: PllPreDiv::DIV1,   // PLLM = 1 → HSI / 1 = 16 MHz
-            mul: PllMul::MUL30,        // PLLN = 30 → 16 MHz * 30 = 480 MHz VCO
-            divr: Some(PllDiv::DIV5),  // PLLR = 5 → 96 MHz (Sysclk)
-            divq: Some(PllDiv::DIV10), // PLLQ = 10 → 48 MHz
-            divp: Some(PllDiv::DIV30), // PLLP = 30 → 16 MHz (USB_OTG_HS)
+            source: PllSource::Hsi,
+            prediv: PllPreDiv::Div1,   // PLLM = 1 → HSI / 1 = 16 MHz
+            mul: PllMul::Mul30,        // PLLN = 30 → 16 MHz * 30 = 480 MHz VCO
+            divr: Some(PllDiv::Div5),  // PLLR = 5 → 96 MHz (Sysclk)
+            divq: Some(PllDiv::Div10), // PLLQ = 10 → 48 MHz
+            divp: Some(PllDiv::Div30), // PLLP = 30 → 16 MHz (USB_OTG_HS)
             frac: Some(0),             // Fractional part (disabled)
         });
 
-        config.rcc.ahb_pre = AHBPrescaler::DIV1;
-        config.rcc.apb1_pre = APBPrescaler::DIV1;
-        config.rcc.apb2_pre = APBPrescaler::DIV1;
-        config.rcc.apb7_pre = APBPrescaler::DIV1;
-        config.rcc.ahb5_pre = AHB5Prescaler::DIV4;
+        config.rcc.ahb_pre = AHBPrescaler::Div1;
+        config.rcc.apb1_pre = APBPrescaler::Div1;
+        config.rcc.apb2_pre = APBPrescaler::Div1;
+        config.rcc.apb7_pre = APBPrescaler::Div1;
+        config.rcc.ahb5_pre = AHB5Prescaler::Div4;
 
-        config.rcc.voltage_scale = VoltageScale::RANGE1;
-        config.rcc.mux.otghssel = mux::Otghssel::PLL1_P;
-        config.rcc.sys = Sysclk::PLL1_R;
+        config.rcc.voltage_scale = VoltageScale::Range1;
+        config.rcc.mux.otghssel = mux::Otghssel::Pll1P;
+        config.rcc.sys = Sysclk::Pll1R;
     }
 
     let p = embassy_stm32::init(config);
@@ -65,7 +67,7 @@ fn main() -> ! {
         cortex_m::asm::nop();
     }
 
-    let layout = Flash::new_blocking(p.FLASH).into_blocking_regions();
+    let layout = Flash::new_blocking(p.FLASH, Default::default()).into_blocking_regions();
     let flash = Mutex::new(RefCell::new(layout.bank1_region));
 
     let config = BootLoaderConfig::from_linkerfile_blocking(&flash, &flash, &flash);
@@ -79,7 +81,7 @@ fn main() -> ! {
     config.vbus_detection = false;
 
     if bl.state == State::DfuDetach {
-        let driver = Driver::new_hs(p.USB_OTG_HS, Irqs, p.PD6, p.PD7, &mut ep_out_buffer, config);
+        let driver = Driver::new_hs(p.USB_OTG_HS, p.PD6, p.PD7, Irqs, &mut ep_out_buffer, config);
         let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
         config.manufacturer = Some("Embassy");
         config.product = Some("USB-DFU Bootloader example");
@@ -93,11 +95,7 @@ fn main() -> ! {
         let mut bos_descriptor = [0; 256];
         let mut control_buf = [0; 4096];
 
-        #[cfg(not(feature = "verify"))]
         let mut state = new_state(updater, DfuAttributes::CAN_DOWNLOAD, ResetImmediate);
-
-        #[cfg(feature = "verify")]
-        let mut state = new_state(updater, DfuAttributes::CAN_DOWNLOAD, ResetImmediate, PUBLIC_SIGNING_KEY);
 
         let mut builder = Builder::new(
             driver,

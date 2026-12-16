@@ -50,6 +50,8 @@ pub struct Pll {
     /// The multiplied clock – `source` divided by `m` times `n` – must be between 128 and 544
     /// MHz. The upper limit may be lower depending on the `Config { voltage_range }`.
     pub mul: PllMul,
+    /// The PLL fractional multiplier (0..=8191).
+    pub fracn: Option<u16>,
     /// The divider for the P output.
     ///
     /// The P output is one of several options
@@ -148,22 +150,22 @@ pub struct Config {
 impl Config {
     pub const fn new() -> Self {
         Self {
-            msis: Some(Msirange::RANGE_4MHZ),
-            msik: Some(Msirange::RANGE_4MHZ),
+            msis: Some(Msirange::Range4mhz),
+            msik: Some(Msirange::Range4mhz),
             hse: None,
             hsi: false,
             hsi48: Some(crate::rcc::Hsi48Config::new()),
             pll1: None,
             pll2: None,
             pll3: None,
-            sys: Sysclk::MSIS,
-            ahb_pre: AHBPrescaler::DIV1,
-            apb1_pre: APBPrescaler::DIV1,
-            apb2_pre: APBPrescaler::DIV1,
-            apb3_pre: APBPrescaler::DIV1,
+            sys: Sysclk::Msis,
+            ahb_pre: AHBPrescaler::Div1,
+            apb1_pre: APBPrescaler::Div1,
+            apb2_pre: APBPrescaler::Div1,
+            apb3_pre: APBPrescaler::Div1,
             #[cfg(dsihost)]
             dsi: None,
-            voltage_range: VoltageScale::RANGE1,
+            voltage_range: VoltageScale::Range1,
             ls: crate::rcc::LsConfig::new(),
             mux: super::mux::ClockMux::default(),
             auto_calibration: MsiAutoCalibration::default(),
@@ -177,10 +179,180 @@ impl Default for Config {
     }
 }
 
+/// Flash wait states for a system clock of `hz` at voltage range `vos` (RM0456 Table 54, LPM=0).
+const fn flash_latency(vos: VoltageScale, hz: u32) -> u8 {
+    match vos {
+        // VOS 1 range VCORE 1.26V - 1.40V
+        VoltageScale::Range1 => match hz {
+            ..=32_000_000 => 0,
+            ..=64_000_000 => 1,
+            ..=96_000_000 => 2,
+            ..=128_000_000 => 3,
+            _ => 4,
+        },
+        // VOS 2 range VCORE 1.15V - 1.26V
+        VoltageScale::Range2 => match hz {
+            ..=30_000_000 => 0,
+            ..=60_000_000 => 1,
+            ..=90_000_000 => 2,
+            _ => 3,
+        },
+        // VOS 3 range VCORE 1.05V - 1.15V
+        VoltageScale::Range3 => match hz {
+            ..=24_000_000 => 0,
+            ..=48_000_000 => 1,
+            _ => 2,
+        },
+        // VOS 4 range VCORE 0.95V - 1.05V
+        VoltageScale::Range4 => match hz {
+            ..=12_000_000 => 0,
+            _ => 1,
+        },
+    }
+}
+
+/// The clocks to bring back after Stop.
+///
+/// U5 wakes up on MSIS (capped at 24 MHz) or HSI16, as chosen by STOPWUCK, in voltage range 4
+/// after Stop 2 and 3, with HSE, the PLLs, HSI48, SHSI and the EPOD booster off. The other
+/// configuration registers and the flash latency are kept (RM0456 10.5.2, 10.7, 11.6). So the
+/// latency must cover the wake-up clock in range 4 before Stop.
+#[cfg(feature = "low-power")]
+#[derive(Clone, Copy)]
+pub(crate) struct StopRestore {
+    cr: crate::pac::rcc::regs::Cr,
+    sw: Sysclk,
+    vos: VoltageScale,
+    boost: bool,
+    latency: u8,
+    /// The flash latency the wake-up clock needs in range 4, if higher than `latency`.
+    wake_latency: Option<u8>,
+}
+
+#[cfg(feature = "low-power")]
+impl StopRestore {
+    pub(crate) fn capture() -> Self {
+        let cfgr1 = RCC.cfgr1().read();
+        let wake_hz = match cfgr1.stopwuck() {
+            crate::pac::rcc::vals::Stopwuck::Hsi => HSI_FREQ.0,
+            crate::pac::rcc::vals::Stopwuck::Msis => {
+                let range = match RCC.icscr1().read().msirgsel() {
+                    Msirgsel::Icscr1 => msirange_to_hertz(RCC.icscr1().read().msisrange()).0,
+                    // MSISSRANGE only goes up to 4 MHz.
+                    Msirgsel::Csr => 4_000_000,
+                };
+                range.min(24_000_000)
+            }
+        };
+        let latency = FLASH.acr().read().latency();
+        let wake_latency = flash_latency(VoltageScale::Range4, wake_hz);
+        let vosr = PWR.vosr().read();
+        Self {
+            cr: RCC.cr().read(),
+            sw: cfgr1.sws(),
+            vos: vosr.vos(),
+            boost: vosr.boosten(),
+            latency,
+            wake_latency: (wake_latency > latency).then_some(wake_latency),
+        }
+    }
+
+    pub(crate) fn enter(&self) {
+        if let Some(latency) = self.wake_latency {
+            FLASH.acr().modify(|w| w.set_latency(latency));
+            while FLASH.acr().read().latency() != latency {}
+        }
+    }
+
+    pub(crate) fn exit(&self) {
+        let s = self.cr;
+        RCC.cr().modify(|w| {
+            w.set_hseon(w.hseon() | s.hseon());
+            w.set_hsion(w.hsion() | s.hsion());
+            w.set_msison(w.msison() | s.msison());
+            w.set_msikon(w.msikon() | s.msikon());
+            w.set_hsi48on(w.hsi48on() | s.hsi48on());
+            w.set_shsion(w.shsion() | s.shsion());
+        });
+        loop {
+            let cr = RCC.cr().read();
+            if (cr.hserdy() | !s.hseon())
+                && (cr.hsirdy() | !s.hsion())
+                && (cr.msisrdy() | !s.msison())
+                && (cr.msikrdy() | !s.msikon())
+                && (cr.hsi48rdy() | !s.hsi48on())
+                && (cr.shsirdy() | !s.shsion())
+            {
+                break;
+            }
+        }
+
+        // RM0456 10.5.4: range first, then the booster, whose input (the PLL1 source) is on now.
+        if PWR.vosr().read().vos() != self.vos {
+            PWR.vosr().modify(|w| w.set_vos(self.vos));
+            while !PWR.vosr().read().vosrdy() {}
+        }
+        if self.boost && !PWR.vosr().read().boosten() {
+            PWR.vosr().modify(|w| w.set_boosten(true));
+            while !PWR.vosr().read().boostrdy() {}
+        }
+
+        RCC.cr().modify(|w| {
+            for n in 0..3 {
+                w.set_pllon(n, w.pllon(n) | s.pllon(n));
+            }
+        });
+        for n in 0..3 {
+            while s.pllon(n) && !RCC.cr().read().pllrdy(n) {}
+        }
+
+        if RCC.cfgr1().read().sws() != self.sw {
+            RCC.cfgr1().modify(|w| w.set_sw(self.sw));
+            while RCC.cfgr1().read().sws() != self.sw {}
+        }
+
+        if self.wake_latency.is_some() {
+            FLASH.acr().modify(|w| w.set_latency(self.latency));
+            while FLASH.acr().read().latency() != self.latency {}
+        }
+
+        if !s.hsion() || !s.msison() || !s.msikon() {
+            RCC.cr().modify(|w| {
+                w.set_hsion(w.hsion() & s.hsion());
+                w.set_msison(w.msison() & s.msison());
+                w.set_msikon(w.msikon() & s.msikon());
+            });
+        }
+    }
+}
+
 pub(crate) unsafe fn init(config: Config) {
-    // Set the requested power mode
-    PWR.vosr().modify(|w| w.set_vos(config.voltage_range));
+    // Configure the clock to a safe default state before starting configuration:
+
+    // 1 - Set power mode to Range1
+    PWR.vosr().modify(|w| w.set_vos(VoltageScale::Range1));
     while !PWR.vosr().read().vosrdy() {}
+
+    //2 - set flash WS to 4
+    FLASH.acr().modify(|w| {
+        w.set_latency(4);
+    });
+
+    // 3 - enable HSI
+    // HSI is the preferred source for a safe clock setup since its value is fixed and it is available on all MCus
+    RCC.cr().modify(|w| w.set_hsion(true));
+    while !RCC.cr().read().hsirdy() {}
+
+    // 4 - set sysclock to HSI
+    RCC.cfgr1().modify(|w| w.set_sw(Sysclk::Hsi));
+    while RCC.cfgr1().read().sws() != Sysclk::Hsi {}
+
+    // 5 - set HPRE to div1 (not strictly necessary, but at this point it is a safe operation and there is no need to keep AHB prescalers)
+    RCC.cfgr2().modify(|w| {
+        w.set_hpre(AHBPrescaler::Div1);
+    });
+
+    // now configuration can proceed without issues:
 
     let lse_calibration_freq = if config.auto_calibration != MsiAutoCalibration::Disabled {
         // LSE must be configured and peripherals clocked for MSI auto-calibration
@@ -220,7 +392,7 @@ pub(crate) unsafe fn init(config: Config) {
     let mut msis = config.msis.map(|range| {
         // Check MSI output per RM0456 § 11.4.10
         match config.voltage_range {
-            VoltageScale::RANGE4 => {
+            VoltageScale::Range4 => {
                 assert!(msirange_to_hertz(range).0 <= 24_000_000);
             }
             _ => {}
@@ -236,7 +408,7 @@ pub(crate) unsafe fn init(config: Config) {
 
         RCC.icscr1().modify(|w| {
             w.set_msisrange(range);
-            w.set_msirgsel(Msirgsel::ICSCR1);
+            w.set_msirgsel(Msirgsel::Icscr1);
         });
         RCC.cr().write(|w| {
             w.set_msipllen(false);
@@ -246,7 +418,7 @@ pub(crate) unsafe fn init(config: Config) {
             (lse_calibration_freq, config.auto_calibration.base_mode())
         {
             // Enable the MSIS auto-calibration feature
-            RCC.cr().modify(|w| w.set_msipllsel(Msipllsel::MSIS));
+            RCC.cr().modify(|w| w.set_msipllsel(Msipllsel::Msis));
             RCC.cr().modify(|w| w.set_msipllen(true));
             calculate_calibrated_msi_frequency(range, freq)
         } else {
@@ -259,7 +431,7 @@ pub(crate) unsafe fn init(config: Config) {
     let mut msik = config.msik.map(|range| {
         // Check MSI output per RM0456 § 11.4.10
         match config.voltage_range {
-            VoltageScale::RANGE4 => {
+            VoltageScale::Range4 => {
                 assert!(msirange_to_hertz(range).0 <= 24_000_000);
             }
             _ => {}
@@ -275,7 +447,7 @@ pub(crate) unsafe fn init(config: Config) {
 
         RCC.icscr1().modify(|w| {
             w.set_msikrange(range);
-            w.set_msirgsel(Msirgsel::ICSCR1);
+            w.set_msirgsel(Msirgsel::Icscr1);
         });
         RCC.cr().modify(|w| {
             w.set_msikon(true);
@@ -284,7 +456,7 @@ pub(crate) unsafe fn init(config: Config) {
             (lse_calibration_freq, config.auto_calibration.base_mode())
         {
             // Enable the MSIK auto-calibration feature
-            RCC.cr().modify(|w| w.set_msipllsel(Msipllsel::MSIK));
+            RCC.cr().modify(|w| w.set_msipllsel(Msipllsel::Msik));
             RCC.cr().modify(|w| w.set_msipllen(true));
             calculate_calibrated_msi_frequency(range, freq)
         } else {
@@ -313,25 +485,20 @@ pub(crate) unsafe fn init(config: Config) {
         // Check if Fast mode should be used
         if config.auto_calibration.is_fast() {
             RCC.cr().modify(|w| {
-                w.set_msipllfast(Msipllfast::FAST);
+                w.set_msipllfast(Msipllfast::Fast);
             });
         }
     }
 
-    let hsi = config.hsi.then(|| {
-        RCC.cr().modify(|w| w.set_hsion(true));
-        while !RCC.cr().read().hsirdy() {}
-
-        HSI_FREQ
-    });
+    let hsi = config.hsi.then(|| HSI_FREQ);
 
     let hse = config.hse.map(|hse| {
         // Check frequency limits per RM456 § 11.4.10
         match config.voltage_range {
-            VoltageScale::RANGE1 | VoltageScale::RANGE2 | VoltageScale::RANGE3 => {
+            VoltageScale::Range1 | VoltageScale::Range2 | VoltageScale::Range3 => {
                 assert!(hse.freq.0 <= 50_000_000);
             }
-            VoltageScale::RANGE4 => {
+            VoltageScale::Range4 => {
                 assert!(hse.freq.0 <= 25_000_000);
             }
         }
@@ -341,8 +508,8 @@ pub(crate) unsafe fn init(config: Config) {
             w.set_hseon(true);
             w.set_hsebyp(hse.mode != HseMode::Oscillator);
             w.set_hseext(match hse.mode {
-                HseMode::Oscillator | HseMode::Bypass => Hseext::ANALOG,
-                HseMode::BypassDigital => Hseext::DIGITAL,
+                HseMode::Oscillator | HseMode::Bypass => Hseext::Analog,
+                HseMode::BypassDigital => Hseext::Digital,
             });
         });
         while !RCC.cr().read().hserdy() {}
@@ -351,16 +518,6 @@ pub(crate) unsafe fn init(config: Config) {
     });
 
     let hsi48 = config.hsi48.map(super::init_hsi48);
-
-    // There's a possibility that a bootloader that ran before us has configured the system clock
-    // source to be PLL1_R. In that case we'd get forever stuck on (de)configuring PLL1 as the chip
-    // prohibits disabling PLL1 when it's used as a source for system clock. Change the system
-    // clock source to MSIS which doesn't suffer from this conflict. The correct source per the
-    // provided config is then set further down.
-    // See https://github.com/embassy-rs/embassy/issues/5072
-    let default_system_clock_source = Config::default().sys;
-    RCC.cfgr1().modify(|w| w.set_sw(default_system_clock_source));
-    while RCC.cfgr1().read().sws() != default_system_clock_source {}
 
     let pll_input = PllInput { hse, hsi, msi: msis };
     let pll1 = config.pll1.map_or_else(
@@ -385,12 +542,24 @@ pub(crate) unsafe fn init(config: Config) {
         |c| init_pll(PllInstance::Pll3, Some(c), &pll_input, config.voltage_range),
     );
 
+    // Verify that sysclk is valid before attempting to change the clock source
+    // This ensures that, even in case of an error, the clock remains in a safe state
     let sys_clk = match config.sys {
-        Sysclk::HSE => hse.unwrap(),
-        Sysclk::HSI => hsi.unwrap(),
-        Sysclk::MSIS => msis.unwrap(),
-        Sysclk::PLL1_R => pll1.r.unwrap(),
+        Sysclk::Hse => hse.unwrap(),
+        Sysclk::Hsi => hsi.unwrap(),
+        Sysclk::Msis => msis.unwrap(),
+        Sysclk::Pll1R => pll1.r.unwrap(),
     };
+
+    let hclk = sys_clk / config.ahb_pre;
+
+    let hclk_max = match config.voltage_range {
+        VoltageScale::Range1 => Hertz::mhz(160),
+        VoltageScale::Range2 => Hertz::mhz(110),
+        VoltageScale::Range3 => Hertz::mhz(55),
+        VoltageScale::Range4 => Hertz::mhz(25),
+    };
+    assert!(hclk <= hclk_max);
 
     // Do we need the EPOD booster to reach the target clock speed per § 10.5.4?
     if sys_clk >= Hertz::mhz(55) {
@@ -399,43 +568,18 @@ pub(crate) unsafe fn init(config: Config) {
         while !PWR.vosr().read().boostrdy() {}
     }
 
+    // modifying flash WS and VOS here is safe because the clock has already been set to HSI
+    // Set the requested power mode
+    PWR.vosr().modify(|w| w.set_vos(config.voltage_range));
+    while !PWR.vosr().read().vosrdy() {}
+
     // The clock source is ready
     // Calculate and set the flash wait states
-    let wait_states = match config.voltage_range {
-        // VOS 1 range VCORE 1.26V - 1.40V
-        VoltageScale::RANGE1 => match sys_clk.0 {
-            ..=32_000_000 => 0,
-            ..=64_000_000 => 1,
-            ..=96_000_000 => 2,
-            ..=128_000_000 => 3,
-            _ => 4,
-        },
-        // VOS 2 range VCORE 1.15V - 1.26V
-        VoltageScale::RANGE2 => match sys_clk.0 {
-            ..=30_000_000 => 0,
-            ..=60_000_000 => 1,
-            ..=90_000_000 => 2,
-            _ => 3,
-        },
-        // VOS 3 range VCORE 1.05V - 1.15V
-        VoltageScale::RANGE3 => match sys_clk.0 {
-            ..=24_000_000 => 0,
-            ..=48_000_000 => 1,
-            _ => 2,
-        },
-        // VOS 4 range VCORE 0.95V - 1.05V
-        VoltageScale::RANGE4 => match sys_clk.0 {
-            ..=12_000_000 => 0,
-            _ => 1,
-        },
-    };
+    let wait_states = flash_latency(config.voltage_range, sys_clk.0);
+
     FLASH.acr().modify(|w| {
         w.set_latency(wait_states);
     });
-
-    // Switch the system clock source
-    RCC.cfgr1().modify(|w| w.set_sw(config.sys));
-    while RCC.cfgr1().read().sws() != config.sys {}
 
     // Configure the bus prescalers
     RCC.cfgr2().modify(|w| {
@@ -443,19 +587,14 @@ pub(crate) unsafe fn init(config: Config) {
         w.set_ppre1(config.apb1_pre);
         w.set_ppre2(config.apb2_pre);
     });
+
     RCC.cfgr3().modify(|w| {
         w.set_ppre3(config.apb3_pre);
     });
 
-    let hclk = sys_clk / config.ahb_pre;
-
-    let hclk_max = match config.voltage_range {
-        VoltageScale::RANGE1 => Hertz::mhz(160),
-        VoltageScale::RANGE2 => Hertz::mhz(110),
-        VoltageScale::RANGE3 => Hertz::mhz(55),
-        VoltageScale::RANGE4 => Hertz::mhz(25),
-    };
-    assert!(hclk <= hclk_max);
+    // now that flash WS, VOS and HPRE are configured, the system can switch the clock source
+    RCC.cfgr1().modify(|w| w.set_sw(config.sys));
+    while RCC.cfgr1().read().sws() != config.sys {}
 
     let (pclk1, pclk1_tim) = super::util::calc_pclk(hclk, config.apb1_pre);
     let (pclk2, pclk2_tim) = super::util::calc_pclk(hclk, config.apb2_pre);
@@ -465,26 +604,26 @@ pub(crate) unsafe fn init(config: Config) {
 
     #[cfg(all(stm32u5, peri_usb_otg_hs))]
     let usb_refck = match config.mux.otghssel {
-        Otghssel::HSE => hse,
-        Otghssel::HSE_DIV_2 => hse.map(|hse_val| hse_val / 2u8),
-        Otghssel::PLL1_P => pll1.p,
-        Otghssel::PLL1_P_DIV_2 => pll1.p.map(|pll1p_val| pll1p_val / 2u8),
+        Otghssel::Hse => hse,
+        Otghssel::HseDiv2 => hse.map(|hse_val| hse_val / 2u8),
+        Otghssel::Pll1P => pll1.p,
+        Otghssel::Pll1PDiv2 => pll1.p.map(|pll1p_val| pll1p_val / 2u8),
     };
     #[cfg(all(stm32u5, peri_usb_otg_hs))]
     let usb_refck_sel = match usb_refck {
         Some(clk_val) => match clk_val {
-            Hertz(16_000_000) => Usbrefcksel::MHZ16,
-            Hertz(19_200_000) => Usbrefcksel::MHZ19_2,
-            Hertz(20_000_000) => Usbrefcksel::MHZ20,
-            Hertz(24_000_000) => Usbrefcksel::MHZ24,
-            Hertz(26_000_000) => Usbrefcksel::MHZ26,
-            Hertz(32_000_000) => Usbrefcksel::MHZ32,
+            Hertz(16_000_000) => Usbrefcksel::Mhz16,
+            Hertz(19_200_000) => Usbrefcksel::Mhz19_2,
+            Hertz(20_000_000) => Usbrefcksel::Mhz20,
+            Hertz(24_000_000) => Usbrefcksel::Mhz24,
+            Hertz(26_000_000) => Usbrefcksel::Mhz26,
+            Hertz(32_000_000) => Usbrefcksel::Mhz32,
             _ => panic!(
                 "cannot select OTG_HS reference clock with source frequency of {}, must be one of 16, 19.2, 20, 24, 26, 32 MHz",
                 clk_val
             ),
         },
-        None => Usbrefcksel::MHZ24,
+        None => Usbrefcksel::Mhz24,
     };
     #[cfg(all(stm32u5, peri_usb_otg_hs))]
     SYSCFG.otghsphycr().modify(|w| {
@@ -545,22 +684,22 @@ pub(crate) unsafe fn init(config: Config) {
 
 fn msirange_to_hertz(range: Msirange) -> Hertz {
     match range {
-        Msirange::RANGE_48MHZ => Hertz(48_000_000),
-        Msirange::RANGE_24MHZ => Hertz(24_000_000),
-        Msirange::RANGE_16MHZ => Hertz(16_000_000),
-        Msirange::RANGE_12MHZ => Hertz(12_000_000),
-        Msirange::RANGE_4MHZ => Hertz(4_000_000),
-        Msirange::RANGE_2MHZ => Hertz(2_000_000),
-        Msirange::RANGE_1_33MHZ => Hertz(1_330_000),
-        Msirange::RANGE_1MHZ => Hertz(1_000_000),
-        Msirange::RANGE_3_072MHZ => Hertz(3_072_000),
-        Msirange::RANGE_1_536MHZ => Hertz(1_536_000),
-        Msirange::RANGE_1_024MHZ => Hertz(1_024_000),
-        Msirange::RANGE_768KHZ => Hertz(768_000),
-        Msirange::RANGE_400KHZ => Hertz(400_000),
-        Msirange::RANGE_200KHZ => Hertz(200_000),
-        Msirange::RANGE_133KHZ => Hertz(133_000),
-        Msirange::RANGE_100KHZ => Hertz(100_000),
+        Msirange::Range48mhz => Hertz(48_000_000),
+        Msirange::Range24mhz => Hertz(24_000_000),
+        Msirange::Range16mhz => Hertz(16_000_000),
+        Msirange::Range12mhz => Hertz(12_000_000),
+        Msirange::Range4mhz => Hertz(4_000_000),
+        Msirange::Range2mhz => Hertz(2_000_000),
+        Msirange::Range1_33mhz => Hertz(1_330_000),
+        Msirange::Range1mhz => Hertz(1_000_000),
+        Msirange::Range3_072mhz => Hertz(3_072_000),
+        Msirange::Range1_536mhz => Hertz(1_536_000),
+        Msirange::Range1_024mhz => Hertz(1_024_000),
+        Msirange::Range768khz => Hertz(768_000),
+        Msirange::Range400khz => Hertz(400_000),
+        Msirange::Range200khz => Hertz(200_000),
+        Msirange::Range133khz => Hertz(133_000),
+        Msirange::Range100khz => Hertz(100_000),
     }
 }
 
@@ -597,10 +736,10 @@ fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput, voltag
     let Some(pll) = config else { return PllOutput::default() };
 
     let src_freq = match pll.source {
-        PllSource::DISABLE => panic!("must not select PLL source as DISABLE"),
-        PllSource::HSE => unwrap!(input.hse),
-        PllSource::HSI => unwrap!(input.hsi),
-        PllSource::MSIS => unwrap!(input.msi),
+        PllSource::Disable => panic!("must not select PLL source as DISABLE"),
+        PllSource::Hse => unwrap!(input.hse),
+        PllSource::Hsi => unwrap!(input.hsi),
+        PllSource::Msis => unwrap!(input.msi),
     };
 
     // Calculate the reference clock, which is the source divided by m
@@ -610,14 +749,14 @@ fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput, voltag
 
     // Check PLL clocks per RM0456 § 11.4.10
     let (vco_min, vco_max, out_max) = match voltage_range {
-        VoltageScale::RANGE1 => (Hertz::mhz(128), Hertz::mhz(544), Hertz::mhz(208)),
-        VoltageScale::RANGE2 => (Hertz::mhz(128), Hertz::mhz(544), Hertz::mhz(110)),
-        VoltageScale::RANGE3 => (Hertz::mhz(128), Hertz::mhz(330), Hertz::mhz(55)),
-        VoltageScale::RANGE4 => panic!("PLL is unavailable in voltage range 4"),
+        VoltageScale::Range1 => (Hertz::mhz(128), Hertz::mhz(544), Hertz::mhz(208)),
+        VoltageScale::Range2 => (Hertz::mhz(128), Hertz::mhz(544), Hertz::mhz(110)),
+        VoltageScale::Range3 => (Hertz::mhz(128), Hertz::mhz(330), Hertz::mhz(55)),
+        VoltageScale::Range4 => panic!("PLL is unavailable in voltage range 4"),
     };
 
     // Calculate the PLL VCO clock
-    let vco_freq = ref_freq * pll.mul;
+    let vco_freq = super::util::calc_pll_vco(ref_freq, pll.mul.to_bits() + 1, pll.fracn);
     assert!(vco_freq >= vco_min && vco_freq <= vco_max);
 
     // Calculate output clocks.
@@ -630,56 +769,47 @@ fn init_pll(instance: PllInstance, config: Option<Pll>, input: &PllInput, voltag
         }
     }
 
-    let divr = match instance {
-        PllInstance::Pll1 => RCC.pll1divr(),
-        PllInstance::Pll2 => RCC.pll2divr(),
-        PllInstance::Pll3 => RCC.pll3divr(),
-    };
-    divr.write(|w| {
+    let n = instance as usize;
+    RCC.plldivr(n).write(|w| {
         w.set_plln(pll.mul);
-        w.set_pllp(pll.divp.unwrap_or(PllDiv::DIV1));
-        w.set_pllq(pll.divq.unwrap_or(PllDiv::DIV1));
-        w.set_pllr(pll.divr.unwrap_or(PllDiv::DIV1));
+        w.set_pllp(pll.divp.unwrap_or(PllDiv::Div1));
+        w.set_pllq(pll.divq.unwrap_or(PllDiv::Div1));
+        w.set_pllr(pll.divr.unwrap_or(PllDiv::Div1));
     });
 
     let input_range = match ref_freq.0 {
-        ..=8_000_000 => Pllrge::FREQ_4TO8MHZ,
-        _ => Pllrge::FREQ_8TO16MHZ,
+        ..=8_000_000 => Pllrge::Freq4to8mhz,
+        _ => Pllrge::Freq8to16mhz,
     };
 
-    macro_rules! write_fields {
-        ($w:ident) => {
-            $w.set_pllpen(pll.divp.is_some());
-            $w.set_pllqen(pll.divq.is_some());
-            $w.set_pllren(pll.divr.is_some());
-            $w.set_pllm(pll.prediv);
-            $w.set_pllsrc(pll.source);
-            $w.set_pllrge(input_range);
-        };
-    }
+    // RM0456 §11.4.6: PLLxFRACN must only be updated while PLLxFRACEN = 0,
+    // and latching requires a 0 -> 1 transition on PLLxFRACEN.
+    RCC.pllcfgr(n).modify(|w| w.set_pllfracen(false));
+    RCC.pllfracr(n).modify(|w| w.set_pllfracn(pll.fracn.unwrap_or(0)));
 
-    match instance {
-        PllInstance::Pll1 => RCC.pll1cfgr().write(|w| {
+    RCC.pllcfgr(n).write(|w| {
+        w.set_pllpen(pll.divp.is_some());
+        w.set_pllqen(pll.divq.is_some());
+        w.set_pllren(pll.divr.is_some());
+        w.set_pllfracen(pll.fracn.is_some());
+        w.set_pllm(pll.prediv);
+        w.set_pllsrc(pll.source);
+        w.set_pllrge(input_range);
+
+        if instance == PllInstance::Pll1 {
             // § 10.5.4: if we're targeting >= 55 MHz, we must configure PLL1MBOOST to a prescaler
             // value that results in an output between 4 and 16 MHz for the PWR EPOD boost
             if r.unwrap() >= Hertz::mhz(55) {
                 // source_clk can be up to 50 MHz, so there's just a few cases:
                 let mboost = match src_freq.0 {
-                    ..=16_000_000 => Pllmboost::DIV1, // Bypass, giving EPOD 4-16 MHz
-                    ..=32_000_000 => Pllmboost::DIV2, // Divide by 2, giving EPOD 8-16 MHz
-                    _ => Pllmboost::DIV4,             // Divide by 4, giving EPOD 8-12.5 MHz
+                    ..=16_000_000 => Pllmboost::Div1, // Bypass, giving EPOD 4-16 MHz
+                    ..=32_000_000 => Pllmboost::Div2, // Divide by 2, giving EPOD 8-16 MHz
+                    _ => Pllmboost::Div4,             // Divide by 4, giving EPOD 8-12.5 MHz
                 };
                 w.set_pllmboost(mboost);
             }
-            write_fields!(w);
-        }),
-        PllInstance::Pll2 => RCC.pll2cfgr().write(|w| {
-            write_fields!(w);
-        }),
-        PllInstance::Pll3 => RCC.pll3cfgr().write(|w| {
-            write_fields!(w);
-        }),
-    }
+        }
+    });
 
     // Enable PLL
     pll_enable(instance, true);

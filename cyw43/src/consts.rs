@@ -1,9 +1,9 @@
 #![allow(unused)]
 
-pub(crate) const FUNC_BUS: u32 = 0;
-pub(crate) const FUNC_BACKPLANE: u32 = 1;
-pub(crate) const FUNC_WLAN: u32 = 2;
-pub(crate) const FUNC_BT: u32 = 3;
+pub(crate) const FUNC_BUS: u8 = 0;
+pub(crate) const FUNC_BACKPLANE: u8 = 1;
+pub(crate) const FUNC_WLAN: u8 = 2;
+pub(crate) const FUNC_BT: u8 = 3;
 
 // Register addresses
 pub(crate) const REG_BUS_CTRL: u32 = 0x0;
@@ -35,7 +35,7 @@ pub(crate) const DATA_ERR_CHK_EN: u32 = 0x40;
 
 // SPI_STATUS_REGISTER bits
 pub(crate) const SPI_STATUS_REGISTER: u32 = 0x00000008;
-pub(crate) const INITIAL_READ: u32 = 0x04;
+pub(crate) const INITIAL_READ: usize = 0x04;
 
 pub(crate) const STATUS_DATA_NOT_AVAILABLE: u32 = 0x00000001;
 pub(crate) const STATUS_UNDERFLOW: u32 = 0x00000002;
@@ -68,28 +68,34 @@ pub(crate) const REG_BACKPLANE_READ_FRAME_BC_HIGH: u32 = 0x1001C;
 pub(crate) const REG_BACKPLANE_WAKEUP_CTRL: u32 = 0x1001E;
 pub(crate) const REG_BACKPLANE_SLEEP_CSR: u32 = 0x1001F;
 
-pub(crate) const I_HMB_SW_MASK: u32 = 0x000000f0;
+pub(crate) const I_HMB_SW_MASK: u32 = 0xF0;
 pub(crate) const I_HMB_FC_CHANGE: u32 = 1 << 5;
+pub(crate) const FRAME_AVAILABLE_MASK: u32 = I_HMB_SW_MASK;
 pub(crate) const SDIO_INT_STATUS: u32 = 0x20;
 pub(crate) const SDIO_INT_HOST_MASK: u32 = 0x24;
 pub(crate) const SDIO_FUNCTION_INT_MASK: u32 = 0x34;
+pub(crate) const SDIO_INT_HOST_MASK_ALL: u8 = 0xFF;
+pub(crate) const SDIO_FUNC_INT_MASK_F1: u8 = 0x02;
+pub(crate) const CCCR_INT_ENABLE_MASTER: u8 = 0x01;
 pub(crate) const SDIO_TO_SB_MAILBOX: u32 = 0x40;
 pub(crate) const SDIO_TO_SB_MAILBOX_DATA: u32 = 0x48;
 pub(crate) const SDIO_TO_HOST_MAILBOX_DATA: u32 = 0x4C;
 pub(crate) const SDIO_SLEEP_CSR: u32 = 0x1001F;
 pub(crate) const SBSDIO_SLPCSR_KEEP_WL_KS: u32 = 1 << 0;
+pub(crate) const SBSDIO_SLPCSR_WL_DEVON: u32 = 1 << 1;
 
 pub(crate) const SMB_DEV_INT: u32 = 1 << 3;
 pub(crate) const SMB_INT_ACK: u32 = 1 << 1;
 pub(crate) const I_HMB_HOST_INT: u32 = 1 << 7;
 pub(crate) const I_HMB_DATA_FWHALT: u32 = 0x0010;
 
-pub(crate) const HOSTINTMASK: u32 = 0x000000F0;
+pub(crate) const HOSTINTMASK: u32 = I_HMB_SW_MASK;
 pub(crate) const BUS_SD_DATA_WIDTH_MASK: u32 = 0x03;
 pub(crate) const BUS_SD_DATA_WIDTH_4BIT: u32 = 0x02;
 pub(crate) const SDIO_SPEED_EHS: u32 = 0x02;
 pub(crate) const SDIOD_CCCR_BRCM_CARDCAP_SECURE_MODE: u32 = 0x80;
 pub(crate) const SBSDIO_DEVICE_CTL: u32 = 0x10009;
+pub(crate) const SDIOD_CCCR_BRCM_CARDCAP_CMD_NODEC: u32 = 0x08;
 pub(crate) const SBSDIO_DEVCTL_ADDR_RST: u32 = 0x40;
 pub(crate) const SDIO_CORE_CHIPID_REG: u32 = 0x330;
 
@@ -104,6 +110,8 @@ pub(crate) const BACKPLANE_WINDOW_SIZE: usize = 0x8000;
 pub(crate) const BACKPLANE_ADDRESS_MASK: u32 = 0x7FFF;
 pub(crate) const BACKPLANE_ADDRESS_32BIT_FLAG: u32 = 0x08000;
 pub(crate) const BACKPLANE_MAX_TRANSFER_SIZE: usize = 64;
+/// Bluetooth memory transfers do not cross this boundary (pico-sdk `cybt_mem_read`/`cybt_mem_write`).
+pub(crate) const BACKPLANE_PAGE_SIZE: usize = 0x1000;
 pub(crate) const BLOCK_BUFFER_SIZE: usize = 1024;
 // Active Low Power (ALP) clock constants
 pub(crate) const BACKPLANE_ALP_AVAIL_REQ: u8 = 0x08;
@@ -111,6 +119,8 @@ pub(crate) const BACKPLANE_ALP_AVAIL: u8 = 0x40;
 pub(crate) const BACKPLANE_FORCE_HW_CLKREQ_OFF: u8 = 0x20;
 pub(crate) const BACKPLANE_FORCE_ALP: u8 = 0x01;
 pub(crate) const BACKPLANE_FORCE_HT: u32 = 0x02;
+pub(crate) const BACKPLANE_HT_AVAIL_REQ: u8 = 0x10;
+pub(crate) const SBSDIO_WCTRL_WL_WAKE_TILL_ALP_AVAIL: u8 = 1 << 0;
 
 // Broadcom AMBA (Advanced Microcontroller Bus Architecture) Interconnect
 // (AI) pub (crate) constants
@@ -156,6 +166,7 @@ pub(crate) const INC_ADDR: bool = true;
 pub(crate) const FIXED_ADDR: bool = false;
 
 pub(crate) const AES_ENABLED: u32 = 0x0004;
+pub(crate) const WPA3_SECURITY: u32 = 0x01000000;
 pub(crate) const WPA2_SECURITY: u32 = 0x00400000;
 
 pub(crate) const MIN_PSK_LEN: usize = 8;
@@ -175,7 +186,8 @@ pub(crate) const BTFW_HEX_LINE_TYPE_ABSOLUTE_32BIT_ADDRESS: u8 = 5;
 
 // Bluetooth constants.
 pub(crate) const SPI_RESP_DELAY_F1: u32 = 0x001d;
-pub(crate) const WHD_BUS_SPI_BACKPLANE_READ_PADD_SIZE: u8 = 4;
+/// F1 (backplane) read response delay, as in cyw43-driver (`CYW43_BACKPLANE_READ_PAD_LEN_BYTES`).
+pub(crate) const F1_RESPONSE_DELAY_BYTES: usize = 16;
 
 pub(crate) const BT2WLAN_PWRUP_WAKE: u32 = 3;
 pub(crate) const BT2WLAN_PWRUP_ADDR: u32 = 0x640894;
@@ -199,14 +211,11 @@ pub(crate) const BTSDIO_OFFSET_HOST2BT_OUT: u32 = 0x00002004;
 pub(crate) const BTSDIO_OFFSET_BT2HOST_IN: u32 = 0x00002008;
 pub(crate) const BTSDIO_OFFSET_BT2HOST_OUT: u32 = 0x0000200C;
 
-pub(crate) const SDIOD_CCCR_IOEN: u32 = 0x02;
-pub(crate) const SDIOD_CCCR_IORDY: u32 = 0x03;
-pub(crate) const SDIOD_CCCR_INTEN: u32 = 0x04;
-pub(crate) const SDIOD_CCCR_BICTRL: u32 = 0x07;
 pub(crate) const SDIOD_CCCR_BLKSIZE_0: u32 = 0x10;
 pub(crate) const SDIOD_CCCR_SPEED_CONTROL: u32 = 0x13;
 pub(crate) const SDIOD_CCCR_BRCM_CARDCAP: u32 = 0xf0;
 pub(crate) const SDIOD_SEP_INT_CTL: u32 = 0xf2;
+pub(crate) const SDIOD_CCCR_IOABORT: u32 = 0x06;
 pub(crate) const SDIOD_CCCR_F1BLKSIZE_0: u32 = 0x110;
 pub(crate) const SDIOD_CCCR_F2BLKSIZE_0: u32 = 0x210;
 pub(crate) const SDIOD_CCCR_F2BLKSIZE_1: u32 = 0x211;
@@ -222,12 +231,14 @@ pub(crate) const SDIO_CHIP_CLOCK_CSR: u32 = 0x1000e;
 pub(crate) const SDIO_PULL_UP: u32 = 0x1000f;
 
 // SDIOD_SEP_INT_CTL bits
-pub(crate) const SEP_INTR_CTL_MASK: u32 = 0x01; // out-of-band interrupt mask
-pub(crate) const SEP_INTR_CTL_EN: u32 = 0x02; // out-of-band interrupt output enable
-pub(crate) const SEP_INTR_CTL_POL: u32 = 0x04; // out-of-band interrupt polarity
+pub(crate) const SEP_INTR_CTL_MASK: u8 = 0x01; // out-of-band interrupt mask
+pub(crate) const SEP_INTR_CTL_EN: u8 = 0x02; // out-of-band interrupt output enable
+pub(crate) const SEP_INTR_CTL_POL: u8 = 0x04; // out-of-band interrupt polarity
 
 pub(crate) const CHIPCOMMON_BASE_ADDRESS: u32 = 0x18000000;
 pub(crate) const SDIO_BASE_ADDRESS: u32 = 0x18002000;
+
+pub(crate) const SFC_RF_TERM: u8 = 1 << 0;
 
 // Security type (authentication and encryption types are combined using bit mask)
 #[allow(non_camel_case_types)]
@@ -236,6 +247,8 @@ pub(crate) const SDIO_BASE_ADDRESS: u32 = 0x18002000;
 pub(crate) enum Security {
     OPEN = 0,
     WPA2_AES_PSK = WPA2_SECURITY | AES_ENABLED,
+    WPA3_SAE = WPA3_SECURITY | AES_ENABLED,
+    WPA3_WPA2_PSK = WPA3_SECURITY | WPA2_SECURITY | AES_ENABLED,
 }
 
 crate::util::enum_from_u8! {

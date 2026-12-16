@@ -49,22 +49,25 @@ fn TIM2() {
         pac::TIM2.ccr(2).modify(|w| w.set_ccr(value));
 
         // reset interrupt flag
-        pac::TIM2.sr().modify(|r| r.set_uif(false));
+        pac::TIM2.sr().write(|r| {
+            r.0 = 0xFFFF_FFFF;
+            r.set_uif(false);
+        });
     }
 }
 
-#[embassy_executor::main]
+#[embassy_executor::main(executor = "embassy_stm32::executor::Executor", entry = "cortex_m_rt::entry")]
 async fn main(_spawner: Spawner) {
     info!("Hello World!");
 
     // configure for 32MHz (HSI16 * 6 / 3)
     let mut config = Config::default();
-    config.rcc.sys = Sysclk::PLL1_R;
+    config.rcc.sys = Sysclk::Pll1R;
     config.rcc.hsi = true;
     config.rcc.pll = Some(Pll {
-        source: PllSource::HSI,
-        div: PllDiv::DIV3,
-        mul: PllMul::MUL6,
+        source: PllSource::Hsi,
+        div: PllDiv::Div3,
+        mul: PllMul::Mul6,
     });
 
     let p = embassy_stm32::init(config);

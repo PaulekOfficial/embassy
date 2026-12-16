@@ -3,12 +3,11 @@
 use core::marker::PhantomData;
 
 use embassy_hal_internal::{Peri, PeripheralType};
-use paste::paste;
 
 use crate::clocks::periph_helpers::NoConfig;
 use crate::clocks::{Gate, enable_and_reset};
 use crate::pac;
-use crate::pac::crc::vals::{Fxor, Tcrc, Tot, Totr, Was};
+use crate::pac::crc::{Tot, Tot as Totr};
 
 /// CRC driver.
 pub struct Crc<'d, M> {
@@ -28,19 +27,19 @@ impl<'d, M: Mode> Crc<'d, M> {
     }
 
     // Configure the underlying peripheral according to the reference manual.
-    fn configure(&mut self, config: Config, width: Tcrc) {
+    fn configure(&mut self, config: Config, width: bool) {
         self.info.regs().ctrl().modify(|w| {
             w.set_fxor(config.complement_out.into());
-            w.set_totr(config.reflect_out.into());
-            w.set_tot(config.reflect_in.into());
-            w.set_was(Was::DATA);
+            w.set_totr(config.reflect_out.output_mode());
+            w.set_tot(config.reflect_in.input_mode());
+            w.set_was(false);
             w.set_tcrc(width);
         });
 
         self.info.regs().gpoly32().write(|w| *w = config.polynomial);
-        self.info.regs().ctrl().modify(|w| w.set_was(Was::SEED));
+        self.info.regs().ctrl().modify(|w| w.set_was(true));
         self.info.regs().data32().write(|w| *w = config.seed);
-        self.info.regs().ctrl().modify(|w| w.set_was(Was::DATA));
+        self.info.regs().ctrl().modify(|w| w.set_was(false));
     }
 
     /// Read the computed CRC value
@@ -84,7 +83,7 @@ impl<'d> Crc<'d, Crc16> {
     /// Instantiates a new CRC peripheral driver in 16-bit mode
     pub fn new_crc16<T: Instance>(peri: Peri<'d, T>, config: Config) -> Self {
         let mut inst = Self::new_inner(peri);
-        inst.configure(config, Tcrc::B16);
+        inst.configure(config, false);
         inst
     }
 
@@ -227,7 +226,7 @@ impl<'d> Crc<'d, Crc32> {
     /// Instantiates a new CRC peripheral driver in 32-bit mode
     pub fn new_crc32<T: Instance>(peri: Peri<'d, T>, config: Config) -> Self {
         let mut inst = Self::new_inner(peri);
-        inst.configure(config, Tcrc::B32);
+        inst.configure(config, true);
         inst
     }
 
@@ -361,7 +360,7 @@ fn read_u16(regs: crate::pac::crc::Crc) -> u16 {
     let ctrl = regs.ctrl().read();
 
     // if transposition is enabled, result sits in the upper 16 bits
-    if matches!(ctrl.totr(), Totr::BYTS_TRNPS | Totr::BYTS_BTS_TRNPS) {
+    if matches!(ctrl.totr(), Totr::BytsTrnps | Totr::BytsBtsTrnps) {
         (regs.data32().read() >> 16) as u16
     } else {
         regs.data16().read()
@@ -715,20 +714,17 @@ pub enum Reflect {
     Yes,
 }
 
-impl From<Reflect> for Tot {
-    fn from(value: Reflect) -> Tot {
-        match value {
-            Reflect::No => Tot::BYTS_TRNPS,
-            Reflect::Yes => Tot::BYTS_BTS_TRNPS,
+impl Reflect {
+    fn input_mode(self) -> Tot {
+        match self {
+            Reflect::No => Tot::BytsTrnps,
+            Reflect::Yes => Tot::BytsBtsTrnps,
         }
     }
-}
-
-impl From<Reflect> for Totr {
-    fn from(value: Reflect) -> Totr {
-        match value {
-            Reflect::No => Totr::NOTRNPS,
-            Reflect::Yes => Totr::BYTS_BTS_TRNPS,
+    fn output_mode(self) -> Totr {
+        match self {
+            Reflect::No => Totr::Notrnps,
+            Reflect::Yes => Totr::BytsBtsTrnps,
         }
     }
 }
@@ -740,16 +736,16 @@ pub enum Complement {
     Yes,
 }
 
-impl From<Complement> for Fxor {
-    fn from(value: Complement) -> Fxor {
+impl From<Complement> for bool {
+    fn from(value: Complement) -> bool {
         match value {
-            Complement::No => Fxor::NOXOR,
-            Complement::Yes => Fxor::INVERT,
+            Complement::No => false,
+            Complement::Yes => true,
         }
     }
 }
 
-trait SealedInstance: Gate<MrccPeriphConfig = NoConfig> {
+pub(crate) trait SealedInstance: Gate<MrccPeriphConfig = NoConfig> {
     fn info() -> &'static Info;
 }
 
@@ -757,8 +753,8 @@ trait SealedInstance: Gate<MrccPeriphConfig = NoConfig> {
 #[allow(private_bounds)]
 pub trait Instance: SealedInstance + PeripheralType + 'static + Send {}
 
-struct Info {
-    regs: pac::crc::Crc,
+pub(crate) struct Info {
+    pub(crate) regs: pac::crc::Crc,
 }
 
 impl Info {
@@ -770,23 +766,21 @@ impl Info {
 
 unsafe impl Sync for Info {}
 
-macro_rules! impl_instance {
-    ($($n:literal),*) => {
-        $(
-            paste!{
-                impl SealedInstance for crate::peripherals::[<CRC $n>] {
-                    fn info() -> &'static Info {
-                        static INFO: Info = Info {
-                            regs: pac::[<CRC $n>],
-                        };
-                        &INFO
-                    }
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_crc_instance {
+    ($n:literal) => {
+        pastey::paste! {
+            impl $crate::crc::SealedInstance for $crate::peripherals::[<CRC $n>] {
+                fn info() -> &'static $crate::crc::Info {
+                    static INFO: $crate::crc::Info = $crate::crc::Info {
+                        regs: $crate::pac::[<CRC $n>],
+                    };
+                    &INFO
                 }
-
-                impl Instance for crate::peripherals::[<CRC $n>] {}
             }
-        )*
+
+            impl $crate::crc::Instance for $crate::peripherals::[<CRC $n>] {}
+        }
     };
 }
-
-impl_instance!(0);

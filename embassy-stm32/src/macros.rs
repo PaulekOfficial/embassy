@@ -4,8 +4,18 @@ macro_rules! peri_trait {
     (
         $(irqs: [$($irq:ident),*],)?
     ) => {
+        pub(crate) struct Info {
+            pub(crate) regs: Regs,
+            #[allow(unused)]
+            pub(crate) rcc: crate::rcc::RccInfo,
+        }
+
         #[allow(private_interfaces)]
         pub(crate) trait SealedInstance {
+            #[allow(unused)]
+            fn regs() -> Regs {
+                Self::info().regs
+            }
             #[allow(unused)]
             fn info() -> &'static Info;
             #[allow(unused)]
@@ -24,11 +34,14 @@ macro_rules! peri_trait {
 }
 
 macro_rules! peri_trait_impl {
-    ($instance:ident, $info:expr) => {
+    ($instance:ident $(, irqs: [$($irq:ident : $impl:ident),* $(,)?])?) => {
         #[allow(private_interfaces)]
         impl SealedInstance for crate::peripherals::$instance {
             fn info() -> &'static Info {
-                static INFO: Info = $info;
+                static INFO: Info = Info {
+                    regs: crate::pac::$instance,
+                    rcc: <crate::peripherals::$instance as crate::rcc::SealedRccPeripheral>::RCC_INFO,
+                };
                 &INFO
             }
             fn state() -> &'static State {
@@ -36,7 +49,11 @@ macro_rules! peri_trait_impl {
                 &STATE
             }
         }
-        impl Instance for crate::peripherals::$instance {}
+        impl Instance for crate::peripherals::$instance {
+            $($(
+                type $irq = crate::interrupt::typelevel::$impl;
+            )*)?
+        }
     };
 }
 
@@ -45,11 +62,11 @@ macro_rules! pin_trait {
         #[doc = concat!(stringify!($signal), " pin trait")]
         pub trait $signal<T: $instance $(, M: $mode)? $(, #[cfg(afio)] $afio)?>: crate::gpio::Pin {
             #[cfg(not(afio))]
-            #[doc = concat!("Get the AF number needed to use this pin as ", stringify!($signal))]
+            #[doc = concat!("Get the AF number needed to use this pin as `", stringify!($signal),"`.")]
             fn af_num(&self) -> u8;
 
             #[cfg(afio)]
-            #[doc = concat!("Configures AFIO_MAPR to use this pin as ", stringify!($signal))]
+            #[doc = concat!("Configures AFIO_MAPR to use this pin as `", stringify!($signal),"`.")]
             fn afio_remap(&self);
         }
     };
@@ -77,7 +94,7 @@ macro_rules! pin_trait_impl {
 macro_rules! pin_trait_afio_impl {
     (@set mapr, $setter:ident, $val:expr) => {
         crate::pac::AFIO.mapr().modify(|w| {
-            w.set_swj_cfg(crate::pac::afio::vals::SwjCfg::NO_OP);
+            w.set_swj_cfg(crate::pac::afio::vals::SwjCfg::NoOp);
             w.$setter($val);
         });
     };
@@ -106,19 +123,19 @@ macro_rules! pin_trait_afio_impl {
     };
 }
 
-#[cfg(any(comp_u5, comp_v2, opamp))]
+#[cfg(any(comp_u5, comp_v1, comp_v2, opamp))]
 macro_rules! analog_pin_trait {
     ($signal:ident, $instance:path $(, $mode:path)?) => {
         #[doc = concat!(stringify!($signal), " pin trait")]
         pub trait $signal<T: $instance $(, M: $mode)?>: crate::gpio::Pin {
             #[cfg(not(afio))]
-            #[doc = concat!("Get the channel number needed to use this pin as ", stringify!($signal))]
+            #[doc = concat!("Get the channel number needed to use this pin as `", stringify!($signal),"`.")]
             fn channel(&self) -> u8;
         }
     };
 }
 
-#[cfg(any(comp_u5, comp_v2, opamp))]
+#[cfg(any(comp_u5, comp_v1, comp_v2, opamp))]
 macro_rules! analog_pin_trait_impl {
     (crate::$mod:ident::$trait:ident$(<$mode:ident>)?, $instance:ident, $pin:ident, $channel:expr) => {
         impl crate::$mod::$trait<crate::peripherals::$instance $(, crate::$mod::$mode)?> for crate::peripherals::$pin {
@@ -146,7 +163,7 @@ macro_rules! dma_trait {
     ($signal:ident, $instance:path$(, $mode:path)?) => {
         #[doc = concat!(stringify!($signal), " DMA request trait")]
         pub trait $signal<T: $instance $(, M: $mode)?>: crate::dma::ChannelInstance {
-            #[doc = concat!("Get the DMA request number needed to use this channel as", stringify!($signal))]
+            #[doc = concat!("Get the DMA request number needed to use this channel as `", stringify!($signal),"`.")]
             /// Note: in some chips, ST calls this the "channel", and calls channels "streams".
             /// `embassy-stm32` always uses the "channel" and "request number" names.
             fn request(&self) -> crate::dma::Request;
@@ -161,7 +178,11 @@ macro_rules! dma_trait_impl {
     (crate::$mod:ident::$trait:ident$(<$mode:ident>)?, $instance:ident, $channel:ident, $request:expr, $remap:expr) => {
         impl crate::$mod::$trait<crate::peripherals::$instance $(, crate::$mod::$mode)?> for crate::peripherals::$channel {
             fn request(&self) -> crate::dma::Request {
-                $request
+                #[cfg(any(dma_v2, bdma_v2, gpdma, dmamux, lpdma))]
+                { return $request }
+
+                #[cfg(not(any(dma_v2, bdma_v2, gpdma, dmamux, lpdma)))]
+                { return () }
             }
 
             fn remap(&self) {
@@ -183,7 +204,7 @@ macro_rules! trigger_trait {
     ($signal:ident, $instance:path$(, $mode:path)?) => {
         #[doc = concat!(stringify!($signal), " trigger trait")]
         pub trait $signal<T: $instance $(, M: $mode)?>  {
-            #[doc = concat!("Get the signal number needed to use this trigger as", stringify!($signal))]
+            #[doc = concat!("Get the signal number needed to use this trigger as `", stringify!($signal),"`.")]
             /// Note: in some chips, ST calls this the "channel", and calls channels "streams".
             /// `embassy-stm32` always uses the "channel" and "request number" names.
             fn signal(&self) -> u8;
@@ -207,8 +228,7 @@ macro_rules! new_dma_nonopt {
     ($name:ident, $irqs:expr) => {{
         let dma = $name;
         dma.remap();
-        let request = dma.request();
-        crate::dma::ChannelAndRequest::new(dma, $irqs, request)
+        crate::dma::ChannelAndRequest::new(dma.request(), dma, $irqs)
     }};
 }
 
@@ -216,40 +236,40 @@ macro_rules! new_dma {
     ($name:ident, $irqs:expr) => {{
         let dma = $name;
         dma.remap();
-        let request = dma.request();
-        Some(crate::dma::ChannelAndRequest::new(dma, $irqs, request))
+        Some(crate::dma::ChannelAndRequest::new(dma.request(), dma, $irqs))
     }};
 }
 
 macro_rules! new_pin {
-    ($name:ident, $af_type:expr) => {{
-        let pin = $name;
-        #[cfg(afio)]
-        pin.afio_remap();
-        pin.set_as_af(
-            #[cfg(not(afio))]
-            pin.af_num(),
-            $af_type,
-        );
-        Some(crate::gpio::Flex::new(pin))
-    }};
+    ($name:ident, $af_type:expr) => {
+        Some(set_as_af!($name, $af_type))
+    };
 }
 
-/// Macro to configure a pin for alternate function use.
+/// Macro to configure a pin for alternate function use, returning it as a [`Flex`](crate::gpio::Flex).
 /// For AFIO chips (STM32F1), it calls afio_remap().
 /// For non-AFIO chips, it calls set_as_af() with the pin's af_num().
+///
+/// The optional third argument is called with the `&mut Flex` before the AF is configured.
 macro_rules! set_as_af {
     ($pin:expr, $af_type:expr) => {
-        #[cfg(afio)]
-        {
-            $pin.set_as_af($af_type);
-            $pin.afio_remap();
-        }
-        #[cfg(not(afio))]
-        {
-            $pin.set_as_af($pin.af_num(), $af_type);
-        }
+        set_as_af!($pin, $af_type, |_| {})
     };
+    ($pin:expr, $af_type:expr, $before:expr) => {{
+        let pin = $pin;
+        #[cfg(afio)]
+        pin.afio_remap();
+        #[cfg(not(afio))]
+        let af_num = pin.af_num();
+        let mut pin = crate::gpio::Flex::new(pin);
+        ($before)(&mut pin);
+        pin.set_as_af(
+            #[cfg(not(afio))]
+            af_num,
+            $af_type,
+        );
+        pin
+    }};
 }
 
 #[cfg(afio)]

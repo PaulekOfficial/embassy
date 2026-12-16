@@ -2,13 +2,14 @@
 #![no_main]
 
 use defmt::info;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::peripherals::ADC1;
 use embassy_stm32::time::mhz;
 use embassy_stm32::{Config, adc, bind_interrupts};
 use embassy_time::Timer;
-use {defmt_rtt as _, panic_probe as _};
+use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
     ADC1_2 => adc::InterruptHandler<ADC1>;
@@ -25,34 +26,34 @@ async fn main(_spawner: Spawner) -> ! {
         });
         config.rcc.pll = Some(Pll {
             src: PllSource::HSE,
-            prediv: PllPreDiv::DIV1,
-            mul: PllMul::MUL9,
+            prediv: PllPreDiv::Div1,
+            mul: PllMul::Mul9,
         });
-        config.rcc.sys = Sysclk::PLL1_P;
-        config.rcc.ahb_pre = AHBPrescaler::DIV1;
-        config.rcc.apb1_pre = APBPrescaler::DIV2;
-        config.rcc.apb2_pre = APBPrescaler::DIV1;
-        config.rcc.adc = AdcClockSource::Pll(AdcPllPrescaler::DIV1);
+        config.rcc.sys = Sysclk::Pll1P;
+        config.rcc.ahb_pre = AHBPrescaler::Div1;
+        config.rcc.apb1_pre = APBPrescaler::Div2;
+        config.rcc.apb2_pre = APBPrescaler::Div1;
+        config.rcc.adc = AdcClockSource::Pll(AdcPllPrescaler::Div1);
     }
     let mut p = embassy_stm32::init(config);
 
     info!("create adc...");
 
-    let mut adc = Adc::new(p.ADC1, Irqs);
+    let mut adc = Adc::new(p.ADC1, Irqs, adc::Config::default());
 
     info!("enable vrefint...");
 
-    let mut vrefint = adc.enable_vref();
+    let mut vrefint = adc.enable_vrefint();
     let mut temperature = adc.enable_temperature();
 
     loop {
-        let vref = adc.read(&mut vrefint, SampleTime::CYCLES601_5).await;
+        let vref = adc.read(&mut vrefint, SampleTime::Cycles601_5).await;
         info!("read vref: {} (should be {})", vref, vrefint.calibrated_value());
 
-        let temp = adc.read(&mut temperature, SampleTime::CYCLES601_5).await;
+        let temp = adc.read(&mut temperature, SampleTime::Cycles601_5).await;
         info!("read temperature: {}", temp);
 
-        let pin = adc.read(&mut p.PA0, SampleTime::CYCLES601_5).await;
+        let pin = adc.read(&mut p.PA0, SampleTime::Cycles601_5).await;
         info!("read pin: {}", pin);
 
         let pin_mv = (pin as u32 * vrefint.calibrated_value() as u32 / vref as u32) * 3300 / 4095;

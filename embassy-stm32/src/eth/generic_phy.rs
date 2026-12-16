@@ -1,14 +1,15 @@
 //! Generic SMI Ethernet PHY
 
+#[cfg(feature = "time")]
+use core::pin::Pin;
 use core::task::Context;
+#[cfg(feature = "time")]
+use core::task::Poll;
 
 #[cfg(feature = "time")]
 use embassy_time::{Duration, Timer};
-#[cfg(feature = "time")]
-use futures_util::FutureExt;
 
-use super::{Phy, StationManagement};
-use crate::block_for_us as blocking_delay_us;
+use crate::eth::{Error, PHY_RESET_TIMEOUT_US, Phy, StationManagement, wait_for};
 
 #[allow(dead_code)]
 mod phy_consts {
@@ -21,6 +22,7 @@ mod phy_consts {
     pub const PHY_REG_ANEXP: u8 = 0x06;
     pub const PHY_REG_ANNPTX: u8 = 0x07;
     pub const PHY_REG_ANNPRX: u8 = 0x08;
+    pub const PHY_REG_GBCR: u8 = 0x09; // 1000BASE-T Control
     pub const PHY_REG_CTL: u8 = 0x0D; // Ethernet PHY Register Control
     pub const PHY_REG_ADDAR: u8 = 0x0E; // Ethernet PHY Address or Data
 
@@ -36,10 +38,13 @@ mod phy_consts {
     pub const PHY_REG_BCR_LOOPBACK: u16 = 1 << 14;
     pub const PHY_REG_BCR_RESET: u16 = 1 << 15;
 
+    pub const PHY_REG_ANTX_100BTX_FD: u16 = 0b1 << 8;
+
+    pub const PHY_REG_ANTX_TECH: u16 = 0b11111 << 5;
+
     pub const PHY_REG_BSR_JABBER: u16 = 1 << 1;
     pub const PHY_REG_BSR_UP: u16 = 1 << 2;
     pub const PHY_REG_BSR_FAULT: u16 = 1 << 4;
-    pub const PHY_REG_BSR_ANDONE: u16 = 1 << 5;
 }
 use self::phy_consts::*;
 
@@ -49,6 +54,8 @@ pub struct GenericPhy<SM: StationManagement> {
     sm: SM,
     #[cfg(feature = "time")]
     poll_interval: Duration,
+    #[cfg(feature = "time")]
+    timer: Timer,
 }
 
 impl<SM: StationManagement> GenericPhy<SM> {
@@ -63,78 +70,111 @@ impl<SM: StationManagement> GenericPhy<SM> {
             sm,
             #[cfg(feature = "time")]
             poll_interval: Duration::from_millis(500),
+            #[cfg(feature = "time")]
+            timer: Timer::after_ticks(0),
         }
     }
 
     /// Construct the PHY. Try to probe all addresses from 0 to 31 during initialization
     ///
-    /// # Panics
-    /// Initialization panics if PHY didn't respond on any address
+    /// Addresses whose PHY ID registers both read all-ones are skipped, because nothing drives
+    /// the MDIO line there.
+    ///
+    /// Ethernet initialization returns [`Error::PhyNotFound`] if no address completes a PHY reset.
     pub fn new_auto(sm: SM) -> Self {
         Self {
             sm,
             phy_addr: 0xFF,
             #[cfg(feature = "time")]
             poll_interval: Duration::from_millis(500),
+            #[cfg(feature = "time")]
+            timer: Timer::after_ticks(0),
         }
     }
 }
 
 impl<SM: StationManagement> Phy for GenericPhy<SM> {
-    fn phy_reset(&mut self) {
+    fn phy_reset(&mut self) -> Result<(), Error> {
         // Detect SMI address
         if self.phy_addr == 0xFF {
             for addr in 0..32 {
-                self.sm.smi_write(addr, PHY_REG_BCR, PHY_REG_BCR_RESET);
-                for _ in 0..10 {
-                    if self.sm.smi_read(addr, PHY_REG_BCR) & PHY_REG_BCR_RESET != PHY_REG_BCR_RESET {
+                let id1 = self.sm.smi_read(addr, PHY_REG_ID1)?;
+                let id2 = self.sm.smi_read(addr, PHY_REG_ID2)?;
+                if (id1, id2) == (u16::MAX, u16::MAX) {
+                    continue;
+                }
+
+                match self.reset_at(addr) {
+                    Ok(()) => {
                         trace!("Found ETH PHY on address {}", addr);
                         self.phy_addr = addr;
-                        return;
+                        return Ok(());
                     }
-                    // Give PHY a total of 100ms to respond
-                    blocking_delay_us(10000);
+                    Err(Error::PhyResetTimeout) => {}
+                    Err(error) => return Err(error),
                 }
             }
-            panic!("PHY did not respond");
+            return Err(Error::PhyNotFound);
         }
 
-        self.sm.smi_write(self.phy_addr, PHY_REG_BCR, PHY_REG_BCR_RESET);
-        while self.sm.smi_read(self.phy_addr, PHY_REG_BCR) & PHY_REG_BCR_RESET == PHY_REG_BCR_RESET {}
+        self.reset_at(self.phy_addr)
     }
 
-    fn phy_init(&mut self) {
+    fn phy_init(&mut self) -> Result<(), Error> {
         // Clear WU CSR
-        self.smi_write_ext(PHY_REG_WUCSR, 0);
+        self.smi_write_ext(PHY_REG_WUCSR, 0)?;
 
-        // Enable auto-negotiation
-        self.sm.smi_write(
-            self.phy_addr,
-            PHY_REG_BCR,
-            PHY_REG_BCR_AN | PHY_REG_BCR_ANRST | PHY_REG_BCR_100M,
-        );
+        #[cfg(eth_v2a)]
+        {
+            // The v2a MAC is fixed at 100M full duplex; advertise only that.
+            let antx = self.sm.smi_read(self.phy_addr, PHY_REG_ANTX)?;
+            let antx = (antx & !PHY_REG_ANTX_TECH) | PHY_REG_ANTX_100BTX_FD;
+            self.sm.smi_write(self.phy_addr, PHY_REG_ANTX, antx)?;
+            self.sm.smi_write(self.phy_addr, PHY_REG_GBCR, 0)?;
+        }
+        self.sm
+            .smi_write(self.phy_addr, PHY_REG_BCR, PHY_REG_BCR_AN | PHY_REG_BCR_ANRST)
     }
 
-    fn poll_link(&mut self, cx: &mut Context) -> bool {
+    fn poll_link(&mut self, cx: &mut Context) -> Option<bool> {
         #[cfg(not(feature = "time"))]
         cx.waker().wake_by_ref();
 
         #[cfg(feature = "time")]
-        let _ = Timer::after(self.poll_interval).poll_unpin(cx);
+        if matches!(Pin::new(&mut self.timer).poll(cx), Poll::Ready(())) {
+            self.timer = Timer::after(self.poll_interval);
 
-        let bsr = self.sm.smi_read(self.phy_addr, PHY_REG_BSR);
-
-        // No link without autonegotiate
-        if bsr & PHY_REG_BSR_ANDONE == 0 {
-            return false;
-        }
-        // No link if link is down
-        if bsr & PHY_REG_BSR_UP == 0 {
-            return false;
+            let _ = Pin::new(&mut self.timer).poll(cx);
+        } else {
+            return None;
         }
 
-        // Got link
-        true
+        match self.sm.smi_read(self.phy_addr, PHY_REG_BSR) {
+            Ok(bsr) => Some(bsr & PHY_REG_BSR_UP != 0),
+            Err(_) => Some(false),
+        }
+    }
+}
+
+impl<SM: StationManagement> GenericPhy<SM> {
+    fn reset_at(&mut self, address: u8) -> Result<(), Error> {
+        self.sm.smi_write(address, PHY_REG_BCR, PHY_REG_BCR_RESET)?;
+        let mut read_error = None;
+        let finished = wait_for(
+            || match self.sm.smi_read(address, PHY_REG_BCR) {
+                Ok(bcr) => bcr & PHY_REG_BCR_RESET == 0,
+                Err(error) => {
+                    read_error = Some(error);
+                    true
+                }
+            },
+            PHY_RESET_TIMEOUT_US,
+        );
+        match read_error {
+            Some(error) => Err(error),
+            None if finished => Ok(()),
+            None => Err(Error::PhyResetTimeout),
+        }
     }
 }
 
@@ -147,11 +187,11 @@ impl<SM: StationManagement> GenericPhy<SM> {
     }
 
     // Writes a value to an extended PHY register in MMD address space
-    fn smi_write_ext(&mut self, reg_addr: u16, reg_data: u16) {
-        self.sm.smi_write(self.phy_addr, PHY_REG_CTL, 0x0003); // set address
-        self.sm.smi_write(self.phy_addr, PHY_REG_ADDAR, reg_addr);
-        self.sm.smi_write(self.phy_addr, PHY_REG_CTL, 0x4003); // set data
-        self.sm.smi_write(self.phy_addr, PHY_REG_ADDAR, reg_data);
+    fn smi_write_ext(&mut self, reg_addr: u16, reg_data: u16) -> Result<(), Error> {
+        self.sm.smi_write(self.phy_addr, PHY_REG_CTL, 0x0003)?; // set address
+        self.sm.smi_write(self.phy_addr, PHY_REG_ADDAR, reg_addr)?;
+        self.sm.smi_write(self.phy_addr, PHY_REG_CTL, 0x4003)?; // set data
+        self.sm.smi_write(self.phy_addr, PHY_REG_ADDAR, reg_data)
     }
 
     /// Access the underlying station management.

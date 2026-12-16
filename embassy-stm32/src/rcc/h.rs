@@ -11,6 +11,7 @@ pub use crate::pac::rcc::vals::{
 };
 use crate::pac::rcc::vals::{Pllrge, Pllvcosel, Timpre};
 use crate::pac::{FLASH, PWR, RCC};
+use crate::rcc::LSI_FREQ;
 #[cfg(dsihost)]
 use crate::rcc::dsi;
 #[cfg(dsihost)]
@@ -78,8 +79,7 @@ pub struct Pll {
     /// PLL multiplication factor.
     pub mul: PllMul,
 
-    #[cfg(any(stm32h743))]
-    /// PLL Fractional multiplier.
+    /// PLL fractional multiplier (0..=8191).
     pub fracn: Option<u16>,
 
     /// PLL P division factor. If None, PLL P output is disabled.
@@ -101,17 +101,17 @@ pub struct Pll {
 
 fn apb_div_tim(apb: &APBPrescaler, clk: Hertz, tim: TimerPrescaler) -> Hertz {
     match (tim, apb) {
-        (TimerPrescaler::DefaultX2, APBPrescaler::DIV1) => clk,
-        (TimerPrescaler::DefaultX2, APBPrescaler::DIV2) => clk,
-        (TimerPrescaler::DefaultX2, APBPrescaler::DIV4) => clk / 2u32,
-        (TimerPrescaler::DefaultX2, APBPrescaler::DIV8) => clk / 4u32,
-        (TimerPrescaler::DefaultX2, APBPrescaler::DIV16) => clk / 8u32,
+        (TimerPrescaler::DefaultX2, APBPrescaler::Div1) => clk,
+        (TimerPrescaler::DefaultX2, APBPrescaler::Div2) => clk,
+        (TimerPrescaler::DefaultX2, APBPrescaler::Div4) => clk / 2u32,
+        (TimerPrescaler::DefaultX2, APBPrescaler::Div8) => clk / 4u32,
+        (TimerPrescaler::DefaultX2, APBPrescaler::Div16) => clk / 8u32,
 
-        (TimerPrescaler::DefaultX4, APBPrescaler::DIV1) => clk,
-        (TimerPrescaler::DefaultX4, APBPrescaler::DIV2) => clk,
-        (TimerPrescaler::DefaultX4, APBPrescaler::DIV4) => clk,
-        (TimerPrescaler::DefaultX4, APBPrescaler::DIV8) => clk / 2u32,
-        (TimerPrescaler::DefaultX4, APBPrescaler::DIV16) => clk / 4u32,
+        (TimerPrescaler::DefaultX4, APBPrescaler::Div1) => clk,
+        (TimerPrescaler::DefaultX4, APBPrescaler::Div2) => clk,
+        (TimerPrescaler::DefaultX4, APBPrescaler::Div4) => clk,
+        (TimerPrescaler::DefaultX4, APBPrescaler::Div8) => clk / 2u32,
+        (TimerPrescaler::DefaultX4, APBPrescaler::Div16) => clk / 4u32,
 
         _ => unreachable!(),
     }
@@ -132,8 +132,8 @@ pub enum TimerPrescaler {
 impl From<TimerPrescaler> for Timpre {
     fn from(value: TimerPrescaler) -> Self {
         match value {
-            TimerPrescaler::DefaultX2 => Timpre::DEFAULT_X2,
-            TimerPrescaler::DefaultX4 => Timpre::DEFAULT_X4,
+            TimerPrescaler::DefaultX2 => Timpre::DefaultX2,
+            TimerPrescaler::DefaultX4 => Timpre::DefaultX4,
         }
     }
 }
@@ -238,32 +238,54 @@ pub struct Config {
 
     /// Per-peripheral kernel clock selection muxes
     pub mux: super::mux::ClockMux,
+
+    /// Enable HSLV mode for XSPI1.
+    /// CAUTION: enabling when VDD_XSPI1 > 2.7 V may be destructive!
+    #[cfg(stm32h7rs)]
+    pub hslv_xspi1: bool,
+    /// Enable HSLV mode for XSPI2.
+    /// CAUTION: enabling when VDD_XSPI2 > 2.7 V may be destructive!
+    #[cfg(stm32h7rs)]
+    pub hslv_xspi2: bool,
+    /// Enable HSLV mode for I/O pins.
+    /// CAUTION: enabling when VDD > 2.7 V may be destructive!
+    #[cfg(stm32h7rs)]
+    pub hslv_io: bool,
+
+    /// Enable the compensation cell for XSPI1.
+    /// Enabling with no active device connected will fail with time-out.
+    #[cfg(stm32h7rs)]
+    pub comp_xspi1: bool,
+    /// Enable the compensation cell for XSPI2.
+    /// Enabling with no active device connected will fail with time-out.
+    #[cfg(stm32h7rs)]
+    pub comp_xspi2: bool,
 }
 
 impl Config {
     pub const fn new() -> Self {
         Self {
-            hsi: Some(HSIPrescaler::DIV1),
+            hsi: Some(HSIPrescaler::Div1),
             hse: None,
             csi: false,
             hsi48: Some(crate::rcc::Hsi48Config::new()),
-            sys: Sysclk::HSI,
+            sys: Sysclk::Hsi,
             pll1: None,
             pll2: None,
             #[cfg(any(rcc_h5, stm32h7, stm32h7rs))]
             pll3: None,
 
             #[cfg(any(stm32h7, stm32h7rs))]
-            d1c_pre: AHBPrescaler::DIV1,
-            ahb_pre: AHBPrescaler::DIV1,
-            apb1_pre: APBPrescaler::DIV1,
-            apb2_pre: APBPrescaler::DIV1,
+            d1c_pre: AHBPrescaler::Div1,
+            ahb_pre: AHBPrescaler::Div1,
+            apb1_pre: APBPrescaler::Div1,
+            apb2_pre: APBPrescaler::Div1,
             #[cfg(not(stm32h7rs))]
-            apb3_pre: APBPrescaler::DIV1,
+            apb3_pre: APBPrescaler::Div1,
             #[cfg(any(stm32h7, stm32h7rs))]
-            apb4_pre: APBPrescaler::DIV1,
+            apb4_pre: APBPrescaler::Div1,
             #[cfg(stm32h7rs)]
-            apb5_pre: APBPrescaler::DIV1,
+            apb5_pre: APBPrescaler::Div1,
 
             #[cfg(dsihost)]
             dsi: None,
@@ -272,13 +294,25 @@ impl Config {
             #[cfg(not(rcc_h7rs))]
             voltage_scale: VoltageScale::Scale0,
             #[cfg(rcc_h7rs)]
-            voltage_scale: VoltageScale::HIGH,
+            voltage_scale: VoltageScale::High,
             ls: crate::rcc::LsConfig::new(),
 
             #[cfg(any(pwr_h7rm0399, pwr_h7rm0455, pwr_h7rm0468, pwr_h7rs))]
             supply_config: SupplyConfig::LDO,
 
             mux: super::mux::ClockMux::default(),
+
+            #[cfg(stm32h7rs)]
+            hslv_xspi1: false,
+            #[cfg(stm32h7rs)]
+            hslv_xspi2: false,
+            #[cfg(stm32h7rs)]
+            hslv_io: false,
+
+            #[cfg(stm32h7rs)]
+            comp_xspi1: false,
+            #[cfg(stm32h7rs)]
+            comp_xspi2: false,
         }
     }
 }
@@ -313,7 +347,7 @@ pub(crate) unsafe fn init(config: Config) {
         match config.supply_config {
             SupplyConfig::Default => {
                 pwr_reg.modify(|w| {
-                    w.set_sdlevel(Sdlevel::RESET);
+                    w.set_sdlevel(Sdlevel::Reset);
                     w.set_sdexthp(false);
                     w.set_sden(true);
                     w.set_ldoen(true);
@@ -378,14 +412,14 @@ pub(crate) unsafe fn init(config: Config) {
     while !PWR.sr1().read().actvosrdy() {}
 
     // Configure voltage scale.
-    #[cfg(any(pwr_h5, pwr_h50))]
+    #[cfg(stm32h5)]
     {
         PWR.voscr().modify(|w| {
             w.set_vos(match config.voltage_scale {
-                VoltageScale::Scale0 => crate::pac::pwr::vals::Vos::SCALE0,
-                VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::SCALE1,
-                VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::SCALE2,
-                VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::SCALE3,
+                VoltageScale::Scale0 => crate::pac::pwr::vals::Vos::Scale0,
+                VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::Scale1,
+                VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::Scale2,
+                VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::Scale3,
             })
         });
         while !PWR.vossr().read().vosrdy() {}
@@ -395,10 +429,10 @@ pub(crate) unsafe fn init(config: Config) {
         // in chips without the overdrive bit, we can go from any scale to any scale directly.
         PWR.d3cr().modify(|w| {
             w.set_vos(match config.voltage_scale {
-                VoltageScale::Scale0 => crate::pac::pwr::vals::Vos::SCALE0,
-                VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::SCALE1,
-                VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::SCALE2,
-                VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::SCALE3,
+                VoltageScale::Scale0 => crate::pac::pwr::vals::Vos::Scale0,
+                VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::Scale1,
+                VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::Scale2,
+                VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::Scale3,
             })
         });
         while !PWR.d3cr().read().vosrdy() {}
@@ -414,11 +448,11 @@ pub(crate) unsafe fn init(config: Config) {
         match config.voltage_scale {
             VoltageScale::Scale0 => {
                 // to go to scale0, we must go to Scale1 first...
-                PWR.d3cr().modify(|w| w.set_vos(crate::pac::pwr::vals::Vos::SCALE1));
+                PWR.d3cr().modify(|w| w.set_vos(crate::pac::pwr::vals::Vos::Scale1));
                 while !PWR.d3cr().read().vosrdy() {}
 
                 // Then enable overdrive.
-                critical_section::with(|_| pac::SYSCFG.pwrcr().modify(|w| w.set_oden(1)));
+                critical_section::with(|_| pac::SYSCFG.pwrcr().modify(|w| w.set_oden(true)));
                 while !PWR.d3cr().read().vosrdy() {}
             }
             _ => {
@@ -426,9 +460,9 @@ pub(crate) unsafe fn init(config: Config) {
                 PWR.d3cr().modify(|w| {
                     w.set_vos(match config.voltage_scale {
                         VoltageScale::Scale0 => unreachable!(),
-                        VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::SCALE1,
-                        VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::SCALE2,
-                        VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::SCALE3,
+                        VoltageScale::Scale1 => crate::pac::pwr::vals::Vos::Scale1,
+                        VoltageScale::Scale2 => crate::pac::pwr::vals::Vos::Scale2,
+                        VoltageScale::Scale3 => crate::pac::pwr::vals::Vos::Scale3,
                     })
                 });
                 while !PWR.d3cr().read().vosrdy() {}
@@ -449,19 +483,16 @@ pub(crate) unsafe fn init(config: Config) {
     #[cfg(stm32h7rs)]
     {
         // Switch the XSPI clock source so it will use HSI
-        RCC.ahbperckselr().modify(|w| w.set_xspi1sel(Xspisel::HCLK5));
-        RCC.ahbperckselr().modify(|w| w.set_xspi2sel(Xspisel::HCLK5));
+        RCC.ccipr1().modify(|w| w.set_xspi1sel(Xspisel::Hclk5));
+        RCC.ccipr1().modify(|w| w.set_xspi2sel(Xspisel::Hclk5));
     };
 
     // Use the HSI clock as system clock during the actual clock setup
-    RCC.cfgr().modify(|w| w.set_sw(Sysclk::HSI));
-    while RCC.cfgr().read().sws() != Sysclk::HSI {}
+    RCC.cfgr().modify(|w| w.set_sw(Sysclk::Hsi));
+    while RCC.cfgr().read().sws() != Sysclk::Hsi {}
 
     // Configure HSI
-    let hsi = match config.hsi {
-        None => None,
-        Some(hsidiv) => Some(HSI_FREQ / hsidiv),
-    };
+    let hsi = config.hsi.map(|hsidiv| HSI_FREQ / hsidiv);
 
     // Configure HSE
     let hse = match config.hse {
@@ -474,8 +505,8 @@ pub(crate) unsafe fn init(config: Config) {
                 w.set_hsebyp(hse.mode != HseMode::Oscillator);
                 #[cfg(any(rcc_h5, rcc_h50, rcc_h7rs))]
                 w.set_hseext(match hse.mode {
-                    HseMode::Oscillator | HseMode::Bypass => pac::rcc::vals::Hseext::ANALOG,
-                    HseMode::BypassDigital => pac::rcc::vals::Hseext::DIGITAL,
+                    HseMode::Oscillator | HseMode::Bypass => pac::rcc::vals::Hseext::Analog,
+                    HseMode::BypassDigital => pac::rcc::vals::Hseext::Digital,
                 });
             });
             RCC.cr().modify(|w| w.set_hseon(true));
@@ -508,35 +539,28 @@ pub(crate) unsafe fn init(config: Config) {
 
     // Configure PLLs.
     let pll_input = PllInput { csi, hse, hsi };
-    let pll1 = config.pll1.map_or_else(
-        || {
-            disable_pll(0);
-            PllOutput::default()
-        },
-        |c| init_pll(0, Some(c), &pll_input),
-    );
-    let pll2 = config.pll2.map_or_else(
-        || {
-            disable_pll(1);
-            PllOutput::default()
-        },
-        |c| init_pll(1, Some(c), &pll_input),
-    );
+    disable_pll(0);
+    let pll1 = config
+        .pll1
+        .map_or_else(PllOutput::default, |c| init_pll(0, c, &pll_input));
+    disable_pll(1);
+    let pll2 = config
+        .pll2
+        .map_or_else(PllOutput::default, |c| init_pll(1, c, &pll_input));
     #[cfg(any(rcc_h5, stm32h7, stm32h7rs))]
-    let pll3 = config.pll3.map_or_else(
-        || {
-            disable_pll(2);
-            PllOutput::default()
-        },
-        |c| init_pll(2, Some(c), &pll_input),
-    );
+    disable_pll(2);
+    #[cfg(any(rcc_h5, stm32h7, stm32h7rs))]
+    let pll3 = config
+        .pll3
+        .map_or_else(PllOutput::default, |c| init_pll(2, c, &pll_input));
 
     // Configure sysclk
     let sys = match config.sys {
-        Sysclk::HSI => unwrap!(hsi),
-        Sysclk::HSE => unwrap!(hse),
-        Sysclk::CSI => unwrap!(csi),
-        Sysclk::PLL1_P => unwrap!(pll1.p),
+        Sysclk::Hsi => unwrap!(hsi),
+        Sysclk::Hse => unwrap!(hse),
+        Sysclk::Csi => unwrap!(csi),
+        Sysclk::Pll1P => unwrap!(pll1.p),
+        #[allow(unreachable_patterns)]
         _ => unreachable!(),
     };
 
@@ -578,15 +602,15 @@ pub(crate) unsafe fn init(config: Config) {
     };
     #[cfg(stm32h7rs)]
     let (d1cpre_clk_max, hclk_max, pclk_max) = match config.voltage_scale {
-        VoltageScale::HIGH => (Hertz(600_000_000), Hertz(300_000_000), Hertz(150_000_000)),
-        VoltageScale::LOW => (Hertz(400_000_000), Hertz(200_000_000), Hertz(100_000_000)),
+        VoltageScale::High => (Hertz(600_000_000), Hertz(300_000_000), Hertz(150_000_000)),
+        VoltageScale::Low => (Hertz(400_000_000), Hertz(200_000_000), Hertz(100_000_000)),
     };
 
     #[cfg(any(stm32h7, stm32h7rs))]
     let hclk = {
         let d1cpre_clk = sys / config.d1c_pre;
         assert!(d1cpre_clk <= d1cpre_clk_max);
-        sys / config.ahb_pre
+        d1cpre_clk / config.ahb_pre
     };
     #[cfg(stm32h5)]
     let hclk = sys / config.ahb_pre;
@@ -617,26 +641,26 @@ pub(crate) unsafe fn init(config: Config) {
 
     #[cfg(all(stm32h7rs, peri_usb_otg_hs))]
     let usb_refck = match config.mux.usbphycsel {
-        Usbphycsel::HSE => hse,
-        Usbphycsel::HSE_DIV_2 => hse.map(|hse_val| hse_val / 2u8),
-        Usbphycsel::PLL3_Q => pll3.q,
+        Usbphycsel::Hse => hse,
+        Usbphycsel::HseDiv2 => hse.map(|hse_val| hse_val / 2u8),
+        Usbphycsel::Pll3Q => pll3.q,
         _ => None,
     };
     #[cfg(all(stm32h7rs, peri_usb_otg_hs))]
     let usb_refck_sel = match usb_refck {
         Some(clk_val) => match clk_val {
-            Hertz(16_000_000) => Usbrefcksel::MHZ16,
-            Hertz(19_200_000) => Usbrefcksel::MHZ19_2,
-            Hertz(20_000_000) => Usbrefcksel::MHZ20,
-            Hertz(24_000_000) => Usbrefcksel::MHZ24,
-            Hertz(26_000_000) => Usbrefcksel::MHZ26,
-            Hertz(32_000_000) => Usbrefcksel::MHZ32,
+            Hertz(16_000_000) => Usbrefcksel::Mhz16,
+            Hertz(19_200_000) => Usbrefcksel::Mhz19_2,
+            Hertz(20_000_000) => Usbrefcksel::Mhz20,
+            Hertz(24_000_000) => Usbrefcksel::Mhz24,
+            Hertz(26_000_000) => Usbrefcksel::Mhz26,
+            Hertz(32_000_000) => Usbrefcksel::Mhz32,
             _ => panic!(
                 "cannot select USBPHYC reference clock with source frequency of {}, must be one of 16, 19.2, 20, 24, 26, 32 MHz",
                 clk_val
             ),
         },
-        None => Usbrefcksel::MHZ24,
+        None => Usbrefcksel::Mhz24,
     };
 
     #[cfg(stm32h7)]
@@ -677,7 +701,7 @@ pub(crate) unsafe fn init(config: Config) {
         });
 
         #[cfg(peri_usb_otg_hs)]
-        RCC.ahbperckselr().modify(|w| {
+        RCC.ccipr1().modify(|w| {
             w.set_usbrefcksel(usb_refck_sel);
         });
     }
@@ -711,19 +735,122 @@ pub(crate) unsafe fn init(config: Config) {
         super::disable_hsi48();
     }
 
-    // IO compensation cell - Requires CSI clock and SYSCFG
-    #[cfg(any(stm32h7))] // TODO h5, h7rs
+    // IO compensation cell(s) - Requires CSI clock and SYSCFG
+    #[cfg(any(stm32h7))] // TODO h5
     if csi.is_some() {
         // Enable the compensation cell, using back-bias voltage code
         // provide by the cell.
         critical_section::with(|_| {
             pac::SYSCFG.cccsr().modify(|w| {
                 w.set_en(true);
-                w.set_cs(false);
-                w.set_hslv(false);
+                w.set_cs(pac::syscfg::vals::Cs::Cell);
             })
         });
-        while !pac::SYSCFG.cccsr().read().rdy() {}
+        while !pac::SYSCFG.cccsr().read().ready() {}
+    }
+    #[cfg(any(stm32h7rs))]
+    if csi.is_some() {
+        // The CSI oscillator must be enabled for this to work.
+        // (RM0477, p.362, Ch. 7.5.2 "Oscillators description".)
+
+        // SBS peripheral clock is required by the compensation cells.
+        RCC.apb4enr().modify(|w| w.set_syscfgen(true));
+
+        // Unlock flash OPTCR, when required, to be able to configure HSLV
+        // (high-speed, low-voltage) mode for the required I/O domains.
+        // The original state of the lock bits will be restored when done.
+        // Note: this also avoids double-unlocking, which is not permitted.
+        // (RM0477, p.581, Ch. 10.3.16: High-speed low-voltage mode)
+        let original_lock_state = FLASH.optcr().read().optlock();
+        let original_opt_pg_state = FLASH.optcr().read().pg_opt();
+        if original_lock_state {
+            FLASH.optkeyr().write_value(0x08192A3B);
+            FLASH.optkeyr().write_value(0x4C5D6E7F);
+        }
+        if !original_opt_pg_state {
+            // Enable write access to the option bits.
+            FLASH.optcr().modify(|w| w.set_pg_opt(true));
+            while FLASH.sr().read().bsy() {}
+        }
+
+        // Set the HSLV option bits to enable HSLV mode configuration for all
+        // three domains. (RM0477, p.272, 5.9.33 "FLASH option byte word 1
+        // status register programming")
+        FLASH.obw1srp().modify(|w| {
+            w.set_octo1_hslv(true);
+            w.set_octo2_hslv(true);
+            w.set_vddio_hslv(true);
+        });
+        while FLASH.sr().read().bsy() {}
+
+        // Restore the original state of the optlock and pg_opt bits. This is
+        // effectively a no-op if no state change was originally required.
+        FLASH.optcr().modify(|w| {
+            w.set_pg_opt(original_opt_pg_state);
+            w.set_optlock(original_lock_state);
+        });
+        while FLASH.sr().read().bsy() {}
+
+        // Configure the HSLV mode domains and I/O compensation cells.
+        pac::SYSCFG.cccsr().modify(|w| {
+            w.set_octo1_iohslv(config.hslv_xspi1);
+            w.set_octo2_iohslv(config.hslv_xspi2);
+            w.set_iohslv(config.hslv_io);
+
+            // Enable the compensation cells, using automatic compensation at
+            // first. Note that an errata applies, which is handled below.
+            w.set_octo1_comp_codesel(pac::syscfg::vals::Cs::Cell);
+            w.set_octo2_comp_codesel(pac::syscfg::vals::Cs::Cell);
+            w.set_comp_codesel(pac::syscfg::vals::Cs::Cell);
+
+            w.set_octo1_comp_en(config.comp_xspi1);
+            w.set_octo2_comp_en(config.comp_xspi2);
+            w.set_comp_en(true);
+        });
+
+        // Wait for the compensation cells to stabilize.
+        // Note: this may never happen for XSPI ports that have no active
+        //       device connected to them. A basic polling time-out is added
+        //       as fall-back, with a diagnostic message.
+        const COMP_POLL_MAX: u32 = 10000; // Enough for maxed-out clocks.
+        let mut poll_cnt = 0;
+        while config.comp_xspi1 && !pac::SYSCFG.cccsr().read().octo1_comp_rdy() && poll_cnt < COMP_POLL_MAX {
+            poll_cnt += 1;
+        }
+        if poll_cnt == COMP_POLL_MAX {
+            warn!("XSPI1 compensation cell ready-flag time-out.");
+        }
+        poll_cnt = 0;
+        while config.comp_xspi2 && !pac::SYSCFG.cccsr().read().octo2_comp_rdy() && poll_cnt < COMP_POLL_MAX {
+            poll_cnt += 1
+        }
+        if poll_cnt == COMP_POLL_MAX {
+            warn!("XSPI2 compensation cell ready-flag time-out.");
+        }
+        while !pac::SYSCFG.cccsr().read().comp_rdy() {}
+
+        // Now the I/O compensation and HSLV mode are configured, there are
+        // still issues with the automatic tuning of the I/O compensation, when
+        // operating over a wider temperature range. A work-around is required,
+        // as explained in the errata:
+        // - Read the auto-tune values at around 30°C ambient and store in non-
+        //   volatile storage. The values should have a correction applied.
+        // - Apply these stored, correct values at boot.
+        //
+        // The fix is applied here, assuming a sufficiently-constant ambient
+        // temperature, but the user should still do the calibration step and
+        // apply the correct values, before attempting high-speed peripheral
+        // access in real-world applications.
+        //
+        // (ES0596, p. 12, Ch 2.2.15 "I/O compensation could alter duty-cycle of high-frequency output signal")
+        // <https://community.st.com/t5/stm32-mcus-products/stm32h7s7l8h6h-xspi-instability/td-p/749315>
+        //
+        // Note: applying the errata to the GPIO compensation cell, as is done
+        //       here, seems to improve this as well, judging by a signal on
+        //       the MCO output pin, although it is not explicitly stated in
+        //       the errata.
+        let ccv = get_corrected_comp_vals();
+        set_and_enable_comp_vals(&ccv);
     }
 
     config.mux.init();
@@ -744,6 +871,8 @@ pub(crate) unsafe fn init(config: Config) {
         pclk4: Some(apb4),
         #[cfg(stm32h7rs)]
         pclk5: Some(apb5),
+        #[cfg(stm32h5ef)]
+        clk48mohci: None,
 
         pclk1_tim: Some(apb1_tim),
         pclk2_tim: Some(apb2_tim),
@@ -754,8 +883,8 @@ pub(crate) unsafe fn init(config: Config) {
         csi: csi,
         hse: hse,
 
-        lse: None,
-        lsi: None,
+        lse: config.ls.lse.map(|l| l.frequency),
+        lsi: config.ls.lsi.then_some(LSI_FREQ),
 
         pll1_q: pll1.q,
         pll2_p: pll2.p,
@@ -791,7 +920,6 @@ pub(crate) unsafe fn init(config: Config) {
         clk48mohci: None, // TODO
         #[cfg(stm32h7rs)]
         usb: Some(Hertz(48_000_000)),
-        #[cfg(stm32h5)]
         hse_div_rtcpre: None, // TODO
     );
 }
@@ -826,51 +954,37 @@ fn disable_pll(num: usize) {
     #[cfg(any(stm32h7, stm32h7rs))]
     RCC.pllckselr().write(|w| w.set_divm(num, PllPreDiv::from_bits(0)));
     #[cfg(stm32h5)]
-    RCC.pllcfgr(num).write(|w| w.set_divm(PllPreDiv::from_bits(0)));
+    RCC.pllcfgr(num).write(|w| w.set_pllm(PllPreDiv::from_bits(0)));
 }
 
-fn init_pll(num: usize, config: Option<Pll>, input: &PllInput) -> PllOutput {
-    let Some(config) = config else {
-        disable_pll(num);
-
-        return PllOutput::default();
-    };
-
+fn init_pll(num: usize, config: Pll, input: &PllInput) -> PllOutput {
     let in_clk = match config.source {
-        PllSource::DISABLE => panic!("must not set PllSource::Disable"),
-        PllSource::HSI => unwrap!(input.hsi),
-        PllSource::HSE => unwrap!(input.hse),
-        PllSource::CSI => unwrap!(input.csi),
+        PllSource::Disable => panic!("must not set PllSource::Disable"),
+        PllSource::Hsi => unwrap!(input.hsi),
+        PllSource::Hse => unwrap!(input.hse),
+        PllSource::Csi => unwrap!(input.csi),
     };
 
     let ref_clk = in_clk / config.prediv as u32;
 
     let ref_range = match ref_clk.0 {
-        ..=1_999_999 => Pllrge::RANGE1,
-        ..=3_999_999 => Pllrge::RANGE2,
-        ..=7_999_999 => Pllrge::RANGE4,
-        ..=16_000_000 => Pllrge::RANGE8,
+        ..=1_999_999 => Pllrge::Range1,
+        ..=3_999_999 => Pllrge::Range2,
+        ..=7_999_999 => Pllrge::Range4,
+        ..=16_000_000 => Pllrge::Range8,
         x => panic!("pll ref_clk out of range: {} hz", x),
     };
 
     // The smaller range (150 to 420 MHz) must
     // be chosen when the reference clock frequency is lower than 2 MHz.
-    let wide_allowed = ref_range != Pllrge::RANGE1;
+    let wide_allowed = ref_range != Pllrge::Range1;
 
-    #[cfg(stm32h743)]
-    let vco_clk = match config.fracn {
-        Some(fracn) => {
-            Hertz::hz((ref_clk.0 as f32 * ((config.mul.to_bits() + 1) as f32 + (fracn as f32 / 8192.0))) as u32)
-        }
-        None => ref_clk * config.mul,
-    };
-    #[cfg(not(stm32h743))]
-    let vco_clk = ref_clk * config.mul;
+    let vco_clk = super::util::calc_pll_vco(ref_clk, config.mul.to_bits() + 1, config.fracn);
 
     let vco_range = if VCO_RANGE.contains(&vco_clk) {
-        Pllvcosel::MEDIUM_VCO
+        Pllvcosel::MediumVco
     } else if wide_allowed && VCO_WIDE_RANGE.contains(&vco_clk) {
-        Pllvcosel::WIDE_VCO
+        Pllvcosel::WideVco
     } else {
         panic!("pll vco_clk out of range: {}", vco_clk)
     };
@@ -895,16 +1009,23 @@ fn init_pll(num: usize, config: Option<Pll>, input: &PllInput) -> PllOutput {
     let t = config.divt.map(|div| vco_clk / div);
 
     #[cfg(stm32h5)]
-    RCC.pllcfgr(num).write(|w| {
-        w.set_pllsrc(config.source);
-        w.set_divm(config.prediv);
-        w.set_pllvcosel(vco_range);
-        w.set_pllrge(ref_range);
-        w.set_pllfracen(false);
-        w.set_pllpen(p.is_some());
-        w.set_pllqen(q.is_some());
-        w.set_pllren(r.is_some());
-    });
+    {
+        if config.fracn.is_some() {
+            // Clear PLLxFRACEN first so setting it to 1 below creates the 0 -> 1 latch edge.
+            RCC.pllcfgr(num).modify(|w| w.set_pllfracen(false));
+        }
+        RCC.pllfracr(num).modify(|w| w.set_pllfracn(config.fracn.unwrap_or(0)));
+        RCC.pllcfgr(num).write(|w| {
+            w.set_pllsrc(config.source);
+            w.set_pllm(config.prediv);
+            w.set_pllvcosel(vco_range);
+            w.set_pllrge(ref_range);
+            w.set_pllfracen(config.fracn.is_some());
+            w.set_pllpen(p.is_some());
+            w.set_pllqen(q.is_some());
+            w.set_pllren(r.is_some());
+        });
+    }
 
     #[cfg(any(stm32h7, stm32h7rs))]
     {
@@ -913,24 +1034,20 @@ fn init_pll(num: usize, config: Option<Pll>, input: &PllInput) -> PllOutput {
             w.set_pllsrc(config.source);
         });
 
-        #[cfg(stm32h743)]
-        if let Some(fracn) = config.fracn {
-            RCC.pllfracr(num).modify(|w| w.set_fracn(fracn))
-        }
+        // Clear PLLxFRACEN first so writing FRACN happens with latch disabled,
+        // and any subsequent 0 -> 1 transition latches cleanly into the SDM.
+        RCC.pllcfgr().modify(|w| w.set_pllfracen(num, false));
+        RCC.pllfracr(num).modify(|w| w.set_fracn(config.fracn.unwrap_or(0)));
 
         RCC.pllcfgr().modify(|w| {
             w.set_pllvcosel(num, vco_range);
             w.set_pllrge(num, ref_range);
 
-            #[cfg(stm32h743)]
-            if config.fracn.is_some() {
-                w.set_pllfracen(num, true);
-            } else {
-                w.set_pllfracen(num, false);
-            }
-
-            #[cfg(not(stm32h743))]
-            w.set_pllfracen(num, false);
+            #[cfg(stm32h7rs)]
+            // RM0477 §7.7.1: even integer mode must latch 0 into the SDM via 0 -> 1 edge.
+            w.set_pllfracen(num, true);
+            #[cfg(not(stm32h7rs))]
+            w.set_pllfracen(num, config.fracn.is_some());
 
             w.set_divpen(num, p.is_some());
             w.set_divqen(num, q.is_some());
@@ -940,19 +1057,24 @@ fn init_pll(num: usize, config: Option<Pll>, input: &PllInput) -> PllOutput {
             #[cfg(stm32h7rs)]
             w.set_divten(num, t.is_some());
         });
+
+        // RM0477 §7.7.1: wait at least 5 us after latching FRACN into the SDM.
+        // SYSCLK is HSI (max HSI_FREQ = 64 MHz) at this point.
+        #[cfg(stm32h7rs)]
+        cortex_m::asm::delay(5 * (HSI_FREQ.0 / 1_000_000));
     }
 
     RCC.plldivr(num).write(|w| {
         w.set_plln(config.mul);
-        w.set_pllp(config.divp.unwrap_or(PllDiv::DIV2));
-        w.set_pllq(config.divq.unwrap_or(PllDiv::DIV2));
-        w.set_pllr(config.divr.unwrap_or(PllDiv::DIV2));
+        w.set_pllp(config.divp.unwrap_or(PllDiv::Div2));
+        w.set_pllq(config.divq.unwrap_or(PllDiv::Div2));
+        w.set_pllr(config.divr.unwrap_or(PllDiv::Div2));
     });
 
     #[cfg(stm32h7rs)]
     RCC.plldivr2(num).write(|w| {
-        w.set_plls(config.divs.unwrap_or(PllDivSt::DIV2));
-        w.set_pllt(config.divt.unwrap_or(PllDivSt::DIV2));
+        w.set_plls(config.divs.unwrap_or(PllDivSt::Div2));
+        w.set_pllt(config.divt.unwrap_or(PllDivSt::Div2));
     });
 
     RCC.cr().modify(|w| w.set_pllon(num, true));
@@ -969,7 +1091,139 @@ fn init_pll(num: usize, config: Option<Pll>, input: &PllInput) -> PllOutput {
     }
 }
 
+/// The clocks to bring back after Stop.
+///
+/// H5 wakes up on HSI (at its HSIDIV frequency) or CSI, as chosen by STOPWUCK, in voltage scale 3,
+/// with HSE, the PLLs and HSI48 off. The configuration registers and the flash latency are kept
+/// (RM0481 10.7.1, 10.8.5, 11.4.9). So the latency must cover the wake-up clock at VOS3 before
+/// Stop, e.g. 3 wait states for HSI at 64 MHz.
+#[cfg(all(feature = "low-power", stm32h5))]
+#[derive(Clone, Copy)]
+pub(crate) struct StopRestore {
+    cr: crate::pac::rcc::regs::Cr,
+    sw: Sysclk,
+    vos: crate::pac::pwr::vals::Vos,
+    /// Flash latency and WRHIGHFREQ.
+    latency: (u8, u8),
+    /// The flash latency the wake-up clock needs at VOS3, if higher than `latency`.
+    wake_latency: Option<(u8, u8)>,
+}
+
+#[cfg(all(feature = "low-power", stm32h5))]
+impl StopRestore {
+    #[cfg(rcc_h50)]
+    const PLLS: usize = 2;
+    #[cfg(not(rcc_h50))]
+    const PLLS: usize = 3;
+
+    pub(crate) fn capture() -> Self {
+        let cr = RCC.cr().read();
+        let cfgr = RCC.cfgr().read();
+        let acr = FLASH.acr().read();
+        let latency = (acr.latency(), acr.wrhighfreq());
+
+        let wake_clk = if cfgr.stopwuck() == crate::pac::rcc::vals::Stopwuck::Csi {
+            CSI_FREQ
+        } else {
+            HSI_FREQ / cr.hsidiv()
+        };
+        let wake_latency = flash_latency(wake_clk / cfgr2_hpre(), VoltageScale::Scale3);
+
+        Self {
+            cr,
+            sw: cfgr.sws(),
+            vos: PWR.voscr().read().vos(),
+            latency,
+            wake_latency: (wake_latency.0 > latency.0).then_some(wake_latency),
+        }
+    }
+
+    pub(crate) fn enter(&self) {
+        if let Some(latency) = self.wake_latency {
+            set_latency(latency);
+        }
+    }
+
+    pub(crate) fn exit(&self) {
+        // The voltage first: the clocks may need more than VOS3.
+        if PWR.voscr().read().vos() != self.vos {
+            PWR.voscr().modify(|w| w.set_vos(self.vos));
+            while !PWR.vossr().read().vosrdy() {}
+        }
+
+        let s = self.cr;
+        RCC.cr().modify(|w| {
+            w.set_hseon(w.hseon() | s.hseon());
+            w.set_csion(w.csion() | s.csion());
+            w.set_hsion(w.hsion() | s.hsion());
+            w.set_hsi48on(w.hsi48on() | s.hsi48on());
+        });
+        loop {
+            let cr = RCC.cr().read();
+            if (cr.hserdy() | !s.hseon())
+                && (cr.csirdy() | !s.csion())
+                && (cr.hsirdy() | !s.hsion())
+                && (cr.hsi48rdy() | !s.hsi48on())
+            {
+                break;
+            }
+        }
+
+        RCC.cr().modify(|w| {
+            for n in 0..Self::PLLS {
+                w.set_pllon(n, w.pllon(n) | s.pllon(n));
+            }
+        });
+        for n in 0..Self::PLLS {
+            while s.pllon(n) && !RCC.cr().read().pllrdy(n) {}
+        }
+
+        if RCC.cfgr().read().sws() != self.sw {
+            RCC.cfgr().modify(|w| w.set_sw(self.sw));
+            while RCC.cfgr().read().sws() != self.sw {}
+        }
+
+        if self.wake_latency.is_some() {
+            set_latency(self.latency);
+        }
+
+        if !s.hsion() || !s.csion() {
+            RCC.cr().modify(|w| {
+                w.set_hsion(w.hsion() & s.hsion());
+                w.set_csion(w.csion() & s.csion());
+            });
+        }
+    }
+}
+
+#[cfg(all(feature = "low-power", stm32h5))]
+fn cfgr2_hpre() -> AHBPrescaler {
+    RCC.cfgr2().read().hpre()
+}
+
+#[cfg(all(feature = "low-power", stm32h5))]
+fn set_latency((latency, wrhighfreq): (u8, u8)) {
+    FLASH.acr().modify(|w| {
+        w.set_latency(latency);
+        w.set_wrhighfreq(wrhighfreq);
+    });
+    while FLASH.acr().read().latency() != latency {}
+}
+
 fn flash_setup(clk: Hertz, vos: VoltageScale) {
+    let (latency, wrhighfreq) = flash_latency(clk, vos);
+
+    debug!("flash: latency={} wrhighfreq={}", latency, wrhighfreq);
+
+    FLASH.acr().write(|w| {
+        w.set_wrhighfreq(wrhighfreq);
+        w.set_latency(latency);
+    });
+    while FLASH.acr().read().latency() != latency {}
+}
+
+/// Flash wait states and programming delay for an AXI/AHB clock of `clk` at voltage scale `vos`.
+fn flash_latency(clk: Hertz, vos: VoltageScale) -> (u8, u8) {
     // RM0481 Rev 1, table 37
     // LATENCY  WRHIGHFREQ  VOS3           VOS2            VOS1            VOS0
     //      0           0   0 to 20 MHz    0 to 30 MHz     0 to 34 MHz     0 to 42 MHz
@@ -1009,7 +1263,7 @@ fn flash_setup(clk: Hertz, vos: VoltageScale) {
         _ => unreachable!(),
     };
 
-    #[cfg(all(flash_h7, not(pwr_h7rm0468)))]
+    #[cfg(all(flash_v5_h7, not(pwr_h7rm0468)))]
     let (latency, wrhighfreq) = match (vos, clk.0) {
         // VOS 0 range VCORE 1.26V - 1.40V
         (VoltageScale::Scale0, ..=70_000_000) => (0, 0),
@@ -1040,7 +1294,7 @@ fn flash_setup(clk: Hertz, vos: VoltageScale) {
 
     // See RM0468 Rev 3 Table 16. FLASH recommended number of wait
     // states and programming delay
-    #[cfg(all(flash_h7, pwr_h7rm0468))]
+    #[cfg(all(flash_v5_h7, pwr_h7rm0468))]
     let (latency, wrhighfreq) = match (vos, clk.0) {
         // VOS 0 range VCORE 1.26V - 1.40V
         (VoltageScale::Scale0, ..=70_000_000) => (0, 0),
@@ -1064,7 +1318,7 @@ fn flash_setup(clk: Hertz, vos: VoltageScale) {
 
     // See RM0455 Rev 10 Table 16. FLASH recommended number of wait
     // states and programming delay
-    #[cfg(flash_h7ab)]
+    #[cfg(flash_v5_h7ab)]
     let (latency, wrhighfreq) = match (vos, clk.0) {
         // VOS 0 range VCORE 1.25V - 1.35V
         (VoltageScale::Scale0, ..=42_000_000) => (0, 0),
@@ -1094,32 +1348,92 @@ fn flash_setup(clk: Hertz, vos: VoltageScale) {
         (VoltageScale::Scale3, ..=88) => (3, 1),
         _ => unreachable!(),
     };
-    #[cfg(flash_h7rs)]
+    #[cfg(flash_v5_h7rs)]
     let (latency, wrhighfreq) = match (vos, clk.0) {
         // VOS high range VCORE 1.30V - 1.40V
-        (VoltageScale::HIGH, ..=40_000_000) => (0, 0),
-        (VoltageScale::HIGH, ..=80_000_000) => (1, 0),
-        (VoltageScale::HIGH, ..=120_000_000) => (2, 1),
-        (VoltageScale::HIGH, ..=160_000_000) => (3, 1),
-        (VoltageScale::HIGH, ..=200_000_000) => (4, 2),
-        (VoltageScale::HIGH, ..=240_000_000) => (5, 2),
-        (VoltageScale::HIGH, ..=280_000_000) => (6, 3),
-        (VoltageScale::HIGH, ..=320_000_000) => (7, 3),
+        (VoltageScale::High, ..=40_000_000) => (0, 0),
+        (VoltageScale::High, ..=80_000_000) => (1, 0),
+        (VoltageScale::High, ..=120_000_000) => (2, 1),
+        (VoltageScale::High, ..=160_000_000) => (3, 1),
+        (VoltageScale::High, ..=200_000_000) => (4, 2),
+        (VoltageScale::High, ..=240_000_000) => (5, 2),
+        (VoltageScale::High, ..=280_000_000) => (6, 3),
+        (VoltageScale::High, ..=320_000_000) => (7, 3),
         // VOS low range VCORE 1.15V - 1.26V
-        (VoltageScale::LOW, ..=36_000_000) => (0, 0),
-        (VoltageScale::LOW, ..=72_000_000) => (1, 0),
-        (VoltageScale::LOW, ..=108_000_000) => (2, 1),
-        (VoltageScale::LOW, ..=144_000_000) => (3, 1),
-        (VoltageScale::LOW, ..=180_000_000) => (4, 2),
-        (VoltageScale::LOW, ..=216_000_000) => (5, 2),
+        (VoltageScale::Low, ..=36_000_000) => (0, 0),
+        (VoltageScale::Low, ..=72_000_000) => (1, 0),
+        (VoltageScale::Low, ..=108_000_000) => (2, 1),
+        (VoltageScale::Low, ..=144_000_000) => (3, 1),
+        (VoltageScale::Low, ..=180_000_000) => (4, 2),
+        (VoltageScale::Low, ..=216_000_000) => (5, 2),
         _ => unreachable!(),
     };
 
-    debug!("flash: latency={} wrhighfreq={}", latency, wrhighfreq);
+    (latency, wrhighfreq)
+}
 
-    FLASH.acr().write(|w| {
-        w.set_wrhighfreq(wrhighfreq);
-        w.set_latency(latency);
+/// Compensation cell calibration values. The N-MOS and P-MOS transistors slew
+/// rate compensation factors are stored for the three different compensation
+/// cells available in the STM32H7RS family.
+#[cfg(stm32h7rs)]
+pub struct CompVals {
+    /// XSPI1 N-MOS transistors slew-rate compensation value [0-15].
+    pub octo1_nsrc: u8,
+    /// XSPI1 P-MOS transistors slew-rate compensation value [0-15].
+    pub octo1_psrc: u8,
+    /// XSPI2 N-MOS transistors slew-rate compensation value [0-15].
+    pub octo2_nsrc: u8,
+    /// XSPI2 P-MOS transistors slew-rate compensation value [0-15].
+    pub octo2_psrc: u8,
+    /// GPIO N-MOS transistors slew-rate compensation value [0-15].
+    pub io_nsrc: u8,
+    /// GPIO P-MOS transistors slew-rate compensation value [0-15].
+    pub io_psrc: u8,
+}
+
+/// Obtain the auto-tuned, slew-rate compensation values for the different
+/// compensation cells. The errata corrections are applied. Following the
+/// errata, these values should be obtained once during production, around
+/// 30°C MCU temperature, for each individual board, and stored in non-volatile
+/// memory for future use. The stored values should then be applied at power-up
+/// to guarantee stable, high-speed operation of the XSPI busses, and other
+/// high-speed I/O. While ST does not discuss the application to the GPIO pins
+/// in general in the errata, applying the errata compensation to those as well
+/// seems to improve the waveform symmetry (eg: MCO).
+/// (ES0596, p. 12, Ch 2.2.15 "I/O compensation could alter duty-cycle of
+/// high-frequency output signal")
+#[cfg(stm32h7rs)]
+pub fn get_corrected_comp_vals() -> CompVals {
+    let ccvalr = pac::SYSCFG.ccvalr().read();
+    return CompVals {
+        octo1_nsrc: ccvalr.octo1_nsrc().saturating_add(2),
+        octo1_psrc: ccvalr.octo1_psrc().saturating_sub(2),
+        octo2_nsrc: ccvalr.octo2_nsrc().saturating_add(2),
+        octo2_psrc: ccvalr.octo2_psrc().saturating_sub(2),
+        io_nsrc: ccvalr.octo2_nsrc().saturating_add(2),
+        io_psrc: ccvalr.octo2_psrc().saturating_sub(2),
+    };
+}
+
+/// Apply static slew-rate compensation values to all compensation cells, and
+/// enable them. These should be the corrected values outlined in the errata.
+/// (ES0596, p. 12, Ch 2.2.15 "I/O compensation could alter duty-cycle of
+/// high-frequency output signal")
+#[cfg(stm32h7rs)]
+pub fn set_and_enable_comp_vals(cv: &CompVals) {
+    pac::SYSCFG.ccswvalr().modify(|w| {
+        // Set the corrected, constant compensation values manually.
+        w.set_octo1_sw_nsrc(cv.octo1_nsrc);
+        w.set_octo1_sw_psrc(cv.octo1_psrc);
+        w.set_octo2_sw_nsrc(cv.octo2_nsrc);
+        w.set_octo2_sw_psrc(cv.octo2_psrc);
+        w.set_sw_nsrc(cv.io_nsrc);
+        w.set_sw_psrc(cv.io_psrc);
     });
-    while FLASH.acr().read().latency() != latency {}
+    pac::SYSCFG.cccsr().modify(|w| {
+        // Switch to use the constant, manual compensation values.
+        w.set_octo1_comp_codesel(pac::syscfg::vals::Cs::Software);
+        w.set_octo2_comp_codesel(pac::syscfg::vals::Cs::Software);
+        w.set_comp_codesel(pac::syscfg::vals::Cs::Software);
+    });
 }

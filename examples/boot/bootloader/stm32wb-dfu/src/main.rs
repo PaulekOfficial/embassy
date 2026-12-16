@@ -8,13 +8,13 @@ use cortex_m_rt::{entry, exception};
 use defmt_rtt as _;
 use embassy_boot_stm32::*;
 use embassy_stm32::flash::{BANK1_REGION, Flash, WRITE_SIZE};
-use embassy_stm32::rcc::WPAN_DEFAULT;
+use embassy_stm32::rcc::Config as RccConfig;
 use embassy_stm32::usb::Driver;
 use embassy_stm32::{bind_interrupts, peripherals, usb};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_usb::{Builder, msos};
 use embassy_usb_dfu::consts::DfuAttributes;
-use embassy_usb_dfu::{ResetImmediate, new_state, usb_dfu};
+use embassy_usb_dfu::{Reset, new_state, usb_dfu};
 
 bind_interrupts!(struct Irqs {
     USB_LP => usb::InterruptHandler<peripherals::USB>;
@@ -25,16 +25,18 @@ bind_interrupts!(struct Irqs {
 // N.B. update to a custom GUID for your own device!
 const DEVICE_INTERFACE_GUIDS: &[&str] = &["{EAA9A5DC-30BA-44BC-9232-606CDC875321}"];
 
-// This is a randomly generated example key.
-//
-// N.B. Please replace with your own!
-#[cfg(feature = "verify")]
-static PUBLIC_SIGNING_KEY: &[u8; 32] = include_bytes!("../secrets/key.pub.short");
+struct ResetImmediate;
+
+impl Reset for ResetImmediate {
+    fn reset(&self) {
+        cortex_m::peripheral::SCB::sys_reset()
+    }
+}
 
 #[entry]
 fn main() -> ! {
     let mut config = embassy_stm32::Config::default();
-    config.rcc = WPAN_DEFAULT;
+    config.rcc = RccConfig::new_wpan();
     let p = embassy_stm32::init(config);
 
     // Prevent a hard fault when accessing flash 'too early' after boot.
@@ -43,14 +45,14 @@ fn main() -> ! {
         cortex_m::asm::nop();
     }
 
-    let layout = Flash::new_blocking(p.FLASH).into_blocking_regions();
+    let layout = Flash::new_blocking(p.FLASH, Default::default()).into_blocking_regions();
     let flash = Mutex::new(RefCell::new(layout.bank1_region));
 
     let config = BootLoaderConfig::from_linkerfile_blocking(&flash, &flash, &flash);
     let active_offset = config.active.offset();
     let bl = BootLoader::prepare::<_, _, _, 2048>(config);
     if bl.state == State::DfuDetach {
-        let driver = Driver::new(p.USB, Irqs, p.PA12, p.PA11);
+        let driver = Driver::new(p.USB, p.PA12, p.PA11, Irqs);
         let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
         config.manufacturer = Some("Embassy");
         config.product = Some("USB-DFU Bootloader example");
@@ -64,11 +66,7 @@ fn main() -> ! {
         let mut bos_descriptor = [0; 256];
         let mut control_buf = [0; 4096];
 
-        #[cfg(not(feature = "verify"))]
         let mut state = new_state(updater, DfuAttributes::CAN_DOWNLOAD, ResetImmediate);
-
-        #[cfg(feature = "verify")]
-        let mut state = new_state(updater, DfuAttributes::CAN_DOWNLOAD, ResetImmediate, PUBLIC_SIGNING_KEY);
 
         let mut builder = Builder::new(
             driver,

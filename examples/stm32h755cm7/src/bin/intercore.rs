@@ -21,13 +21,14 @@
 use core::mem::MaybeUninit;
 
 use cortex_m::asm;
-use cortex_m::peripheral::MPU;
+use cortex_m::peripheral::{CPUID, MPU, SCB};
 use defmt::*;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
 use embassy_stm32::{Config, SharedData};
 use embassy_time::Timer;
+use panic_probe as _;
 use shared::{SHARED_LED_STATE, SRAM4_BASE_ADDRESS, SRAM4_REGION_NUMBER, SRAM4_SIZE_LOG2};
-use {defmt_rtt as _, panic_probe as _};
 
 /// Module providing shared memory constructs for intercore communication
 mod shared {
@@ -141,12 +142,22 @@ fn configure_mpu_non_cacheable(mpu: &mut MPU) {
     info!("MPU configured - SRAM4 set as non-cacheable");
 }
 
+#[inline(never)]
+fn enable_dcache(scb: &mut SCB, cpuid: &mut CPUID) {
+    scb.enable_dcache(cpuid);
+}
+
+#[inline(never)]
+fn enable_icache(scb: &mut SCB) {
+    scb.enable_icache();
+}
+
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) -> ! {
     // Set up MPU and cache configuration
     {
         let mut cp = cortex_m::Peripherals::take().unwrap();
-        let scb = &mut cp.SCB;
+        let mut scb = &mut cp.SCB;
 
         // First disable caches
         scb.disable_icache();
@@ -156,8 +167,8 @@ async fn main(_spawner: Spawner) -> ! {
         configure_mpu_non_cacheable(&mut cp.MPU);
 
         // Re-enable caches
-        scb.enable_icache();
-        scb.enable_dcache(&mut cp.CPUID);
+        enable_icache(&mut scb);
+        enable_dcache(&mut scb, &mut cp.CPUID);
         asm::dsb();
         asm::isb();
     }
@@ -166,23 +177,24 @@ async fn main(_spawner: Spawner) -> ! {
     let mut config = Config::default();
     {
         use embassy_stm32::rcc::*;
-        config.rcc.hsi = Some(HSIPrescaler::DIV1);
+        config.rcc.hsi = Some(HSIPrescaler::Div1);
         config.rcc.csi = true;
         config.rcc.hsi48 = Some(Default::default());
         config.rcc.pll1 = Some(Pll {
-            source: PllSource::HSI,
-            prediv: PllPreDiv::DIV4,
-            mul: PllMul::MUL50,
-            divp: Some(PllDiv::DIV2),
-            divq: Some(PllDiv::DIV8),
+            source: PllSource::Hsi,
+            prediv: PllPreDiv::Div4,
+            mul: PllMul::Mul50,
+            fracn: None,
+            divp: Some(PllDiv::Div2),
+            divq: Some(PllDiv::Div8),
             divr: None,
         });
-        config.rcc.sys = Sysclk::PLL1_P;
-        config.rcc.ahb_pre = AHBPrescaler::DIV2;
-        config.rcc.apb1_pre = APBPrescaler::DIV2;
-        config.rcc.apb2_pre = APBPrescaler::DIV2;
-        config.rcc.apb3_pre = APBPrescaler::DIV2;
-        config.rcc.apb4_pre = APBPrescaler::DIV2;
+        config.rcc.sys = Sysclk::Pll1P;
+        config.rcc.ahb_pre = AHBPrescaler::Div2;
+        config.rcc.apb1_pre = APBPrescaler::Div2;
+        config.rcc.apb2_pre = APBPrescaler::Div2;
+        config.rcc.apb3_pre = APBPrescaler::Div2;
+        config.rcc.apb4_pre = APBPrescaler::Div2;
         config.rcc.voltage_scale = VoltageScale::Scale1;
         config.rcc.supply_config = SupplyConfig::DirectSMPS;
     }

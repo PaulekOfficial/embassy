@@ -8,6 +8,10 @@ use super::{Mailbox, TransmitStatus};
 use crate::can::enums::BusError;
 use crate::can::frame::{Envelope, Frame, Header};
 
+fn classic_can_data_len(dlc: u8) -> u8 {
+    dlc.min(8)
+}
+
 pub(crate) struct Registers(pub crate::pac::can::Can);
 
 impl Registers {
@@ -45,8 +49,8 @@ impl Registers {
         let sync_jump_width = u8::from(bt.sync_jump_width) & 0x7F;
         self.0.btr().modify(|reg| {
             reg.set_brp(prescaler - 1);
-            reg.set_ts(0, seg1 - 1);
-            reg.set_ts(1, seg2 - 1);
+            reg.set_ts1(seg1 - 1);
+            reg.set_ts2(seg2 - 1);
             reg.set_sjw(sync_jump_width - 1);
         });
     }
@@ -54,8 +58,8 @@ impl Registers {
     /// Enables or disables silent mode: Disconnects the TX signal from the pin.
     pub fn set_silent(&self, enabled: bool) {
         let mode = match enabled {
-            false => stm32_metapac::can::vals::Silm::NORMAL,
-            true => stm32_metapac::can::vals::Silm::SILENT,
+            false => stm32_metapac::can::vals::Silm::Normal,
+            true => stm32_metapac::can::vals::Silm::Silent,
         };
         self.0.btr().modify(|reg| reg.set_silm(mode));
     }
@@ -67,7 +71,7 @@ impl Registers {
     ///
     /// Automatic retransmission is enabled by default.
     pub fn set_automatic_retransmit(&self, enabled: bool) {
-        self.0.mcr().modify(|reg| reg.set_nart(enabled));
+        self.0.mcr().modify(|reg| reg.set_nart(!enabled));
     }
 
     /// Enables or disables loopback mode: Internally connects the TX and RX
@@ -147,29 +151,29 @@ impl Registers {
     pub fn curr_error(&self) -> Option<BusError> {
         if !self.0.msr().read().erri() {
             // This ensures that once a single error instance has
-            // been acknowledged and forwared to the bus message consumer
-            // we don't continue to re-forward the same error occurrance for an
+            // been acknowledged and forwarded to the bus message consumer
+            // we don't continue to re-forward the same error occurrence for an
             // in-definite amount of time.
             return None;
         }
 
         // Since we have not already acknowledge the error, and the interrupt was
         // disabled in the ISR, we will acknowledge the current error and re-enable the interrupt
-        // so futher errors are captured
+        // so further errors are captured
         self.0.msr().modify(|m| m.set_erri(true));
         self.0.ier().modify(|i| i.set_errie(true));
 
         let err = self.0.esr().read();
-        if err.lec() != Lec::NO_ERROR {
+        if err.lec() != Lec::NoError {
             return Some(match err.lec() {
-                Lec::STUFF => BusError::Stuff,
-                Lec::FORM => BusError::Form,
-                Lec::ACK => BusError::Acknowledge,
-                Lec::BIT_RECESSIVE => BusError::BitRecessive,
-                Lec::BIT_DOMINANT => BusError::BitDominant,
-                Lec::CRC => BusError::Crc,
-                Lec::CUSTOM => BusError::Software,
-                Lec::NO_ERROR => unreachable!(),
+                Lec::Stuff => BusError::Stuff,
+                Lec::Form => BusError::Form,
+                Lec::Ack => BusError::Acknowledge,
+                Lec::BitRecessive => BusError::BitRecessive,
+                Lec::BitDominant => BusError::BitDominant,
+                Lec::Crc => BusError::Crc,
+                Lec::Custom => BusError::Software,
+                Lec::NoError => unreachable!(),
             });
         }
         None
@@ -191,7 +195,7 @@ impl Registers {
 
     /// Puts a CAN frame in a transmit mailbox for transmission on the bus.
     ///
-    /// The behavior of this function depends on wheter or not FIFO scheduling is enabled.
+    /// The behavior of this function depends on whether or not FIFO scheduling is enabled.
     /// See [`Self::set_tx_fifo_scheduling()`] and [`Self::tx_fifo_scheduling_enabled()`].
     ///
     /// # Priority based scheduling
@@ -227,7 +231,7 @@ impl Registers {
             // We will not drop a lower priority frame, we just report WouldBlock.
             return Err(nb::Error::WouldBlock);
         } else if !fifo_scheduling && frame_is_pending {
-            // Priority scheduling is enabled and alteast one mailbox is full.
+            // Priority scheduling is enabled and at least one mailbox is full.
             //
             // In this mode, the peripheral transmits high priority frames first.
             // Frames with identical priority should be transmitted in FIFO order,
@@ -301,7 +305,7 @@ impl Registers {
             w.0 = id.0;
             w.set_txrq(true);
             if frame.header().rtr() {
-                w.set_rtr(Rtr::REMOTE);
+                w.set_rtr(Rtr::Remote);
             }
         });
     }
@@ -400,7 +404,7 @@ impl Registers {
         }
 
         let rir = fifo.rir().read();
-        let id: embedded_can::Id = if rir.ide() == Ide::STANDARD {
+        let id: embedded_can::Id = if rir.ide() == Ide::Standard {
             unwrap!(embedded_can::StandardId::new(rir.stid())).into()
         } else {
             let stid = (rir.stid() & 0x7FF) as u32;
@@ -409,8 +413,8 @@ impl Registers {
             unwrap!(embedded_can::ExtendedId::new(id)).into()
         };
         let rdtr = fifo.rdtr().read();
-        let data_len = rdtr.dlc();
-        let rtr = rir.rtr() == stm32_metapac::can::vals::Rtr::REMOTE;
+        let data_len = classic_can_data_len(rdtr.dlc());
+        let rtr = rir.rtr() == stm32_metapac::can::vals::Rtr::Remote;
 
         #[cfg(not(feature = "time"))]
         let ts = rdtr.time();
@@ -425,6 +429,24 @@ impl Registers {
         rfr.modify(|v| v.set_rfom(true));
 
         Some(envelope)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classic_can_data_len;
+    use crate::can::frame::{Frame, Header};
+
+    #[test]
+    fn classic_can_dlc_never_exceeds_eight_data_bytes() {
+        for dlc in 0..=15 {
+            let len = classic_can_data_len(dlc);
+            assert_eq!(len, dlc.min(8));
+
+            let header = Header::new(embedded_can::StandardId::new(1).unwrap().into(), len, false);
+            let frame = Frame::new(header, &[0; 8]).unwrap();
+            assert_eq!(frame.data().len(), usize::from(len));
+        }
     }
 }
 
@@ -492,7 +514,7 @@ impl IdReg {
         self.0 & Self::IDE_MASK != 0
     }
 
-    /// Returns `true` if the identifer is part of a remote frame (RTR bit set).
+    /// Returns `true` if the identifier is part of a remote frame (RTR bit set).
     fn rtr(self) -> bool {
         self.0 & Self::RTR_MASK != 0
     }

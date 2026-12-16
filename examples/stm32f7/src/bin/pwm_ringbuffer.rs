@@ -2,13 +2,15 @@
 #![no_main]
 
 use defmt::*;
+use defmt_rtt as _;
 use embassy_executor::Spawner;
+use embassy_stm32::dma::RingBufferTableSlot;
 use embassy_stm32::gpio::OutputType;
 use embassy_stm32::time::mhz;
 use embassy_stm32::timer::simple_pwm::{PwmPin, SimplePwm};
 use embassy_stm32::{Config, bind_interrupts, dma, peripherals};
 use embassy_time::Timer;
-use {defmt_rtt as _, panic_probe as _};
+use panic_probe as _;
 
 bind_interrupts!(struct Irqs {
     DMA2_STREAM5 => dma::InterruptHandler<peripherals::DMA2_CH5>;
@@ -31,18 +33,18 @@ async fn main(_spawner: Spawner) {
             freq: Hertz(8_000_000),
             mode: HseMode::Bypass,
         });
-        config.rcc.pll_src = PllSource::HSE;
+        config.rcc.pll_src = PllSource::Hse;
         config.rcc.pll = Some(Pll {
-            prediv: PllPreDiv::DIV4,
-            mul: PllMul::MUL200,
-            divp: Some(PllPDiv::DIV2), // 8mhz / 4 * 200 / 2 = 200Mhz
-            divq: Some(PllQDiv::DIV4), // 8mhz / 4 * 200 / 4 = 100Mhz
+            prediv: PllPreDiv::Div4,
+            mul: PllMul::Mul200,
+            divp: Some(PllPDiv::Div2), // 8mhz / 4 * 200 / 2 = 200Mhz
+            divq: Some(PllQDiv::Div4), // 8mhz / 4 * 200 / 4 = 100Mhz
             divr: None,
         });
-        config.rcc.ahb_pre = AHBPrescaler::DIV1;
-        config.rcc.apb1_pre = APBPrescaler::DIV4;
-        config.rcc.apb2_pre = APBPrescaler::DIV2;
-        config.rcc.sys = Sysclk::PLL1_P;
+        config.rcc.ahb_pre = AHBPrescaler::Div1;
+        config.rcc.apb1_pre = APBPrescaler::Div4;
+        config.rcc.apb2_pre = APBPrescaler::Div2;
+        config.rcc.sys = Sysclk::Pll1P;
     }
     let p = embassy_stm32::init(config);
 
@@ -76,6 +78,8 @@ async fn main(_spawner: Spawner) {
     const BUFFER_SIZE: usize = 128;
     static mut DMA_BUFFER: [u16; BUFFER_SIZE] = [0u16; BUFFER_SIZE];
     let dma_buffer = unsafe { &mut *core::ptr::addr_of_mut!(DMA_BUFFER) };
+    static mut SLOT: RingBufferTableSlot = RingBufferTableSlot::new();
+    let slot = unsafe { &mut *core::ptr::addr_of_mut!(SLOT) };
 
     // Pre-fill buffer with initial sine wave using lookup table approach
     for i in 0..BUFFER_SIZE {
@@ -90,7 +94,7 @@ async fn main(_spawner: Spawner) {
     }
 
     // Convert channel 2 to ring-buffered PWM
-    let mut ring_pwm = pwm.ch2().into_ring_buffered_channel(p.DMA2_CH5, dma_buffer, Irqs);
+    let mut ring_pwm = pwm.ch2().into_ring_buffered_channel(p.DMA2_CH5, dma_buffer, slot, Irqs);
 
     info!("Ring buffer capacity: {}", ring_pwm.capacity());
 

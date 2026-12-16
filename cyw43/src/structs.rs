@@ -9,8 +9,8 @@ macro_rules! impl_bytes {
 
             /// Convert to byte array.
             #[allow(unused)]
-            pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-                unsafe { core::mem::transmute(*self) }
+            pub fn to_bytes(&self) -> &[u8; Self::SIZE] {
+                unsafe { core::mem::transmute(self) }
             }
 
             /// Create from byte array.
@@ -58,7 +58,7 @@ pub struct SharedMemData {
 }
 impl_bytes!(SharedMemData);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SharedMemLog {
@@ -69,7 +69,7 @@ pub struct SharedMemLog {
 }
 impl_bytes!(SharedMemLog);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SdpcmHeader {
@@ -96,7 +96,7 @@ impl SdpcmHeader {
     pub fn parse(packet: &mut [u8]) -> Option<(&mut Self, &mut [u8])> {
         let packet_len = packet.len();
         if packet_len < Self::SIZE {
-            warn!("packet too short, len={}", packet.len());
+            debug!("packet too short, len={}", packet.len());
             return None;
         }
         let (sdpcm_header, sdpcm_packet) = packet.split_at_mut(Self::SIZE);
@@ -113,12 +113,22 @@ impl SdpcmHeader {
             return None;
         }
 
-        let sdpcm_packet = &mut sdpcm_packet[(sdpcm_header.header_length as usize - Self::SIZE)..];
+        let header_length = sdpcm_header.header_length as usize;
+        if header_length < Self::SIZE {
+            warn!("sdpcm header_length too short: {}", header_length);
+            return None;
+        }
+        if header_length > packet_len {
+            warn!("sdpcm header_length beyond packet: {}", header_length);
+            return None;
+        }
+
+        let sdpcm_packet = &mut sdpcm_packet[(header_length - Self::SIZE)..];
         Some((sdpcm_header, sdpcm_packet))
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[repr(C, packed(2))]
 pub struct CdcHeader {
     pub cmd: u32,
@@ -166,7 +176,7 @@ impl CdcHeader {
 pub const BDC_VERSION: u8 = 2;
 pub const BDC_VERSION_SHIFT: u8 = 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct BdcHeader {
@@ -198,7 +208,7 @@ impl BdcHeader {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct EthernetHeader {
@@ -214,7 +224,7 @@ impl EthernetHeader {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct EventHeader {
@@ -233,11 +243,11 @@ impl EventHeader {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 // #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C, packed(2))]
 pub struct EventMessage {
-    /// version   
+    /// version
     pub version: u16,
     /// see flags below
     pub flags: u16,
@@ -313,7 +323,6 @@ impl EventMessage {
     }
 }
 
-#[derive(Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C, packed(2))]
 pub struct EventPacket {
@@ -322,6 +331,16 @@ pub struct EventPacket {
     pub msg: EventMessage,
 }
 impl_bytes!(EventPacket);
+
+impl Clone for EventPacket {
+    fn clone(&self) -> Self {
+        Self {
+            eth: self.eth.clone(),
+            hdr: self.hdr.clone(),
+            msg: self.msg.clone(),
+        }
+    }
+}
 
 impl EventPacket {
     pub fn parse(packet: &mut [u8]) -> Option<(&mut Self, &mut [u8])> {
@@ -346,7 +365,7 @@ impl EventPacket {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[repr(C)]
 pub struct DownloadHeader {
     pub flag: u16, //
@@ -365,7 +384,7 @@ pub const DOWNLOAD_FLAG_HANDLER_VER: u16 = 0x1000;
 // Country Locale Matrix (CLM)
 pub const DOWNLOAD_TYPE_CLM: u16 = 2;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct CountryInfo {
@@ -375,7 +394,7 @@ pub struct CountryInfo {
 }
 impl_bytes!(CountryInfo);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SsidInfo {
@@ -384,7 +403,7 @@ pub struct SsidInfo {
 }
 impl_bytes!(SsidInfo);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct PassphraseInfo {
@@ -394,7 +413,7 @@ pub struct PassphraseInfo {
 }
 impl_bytes!(PassphraseInfo);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SaePassphraseInfo {
@@ -403,7 +422,7 @@ pub struct SaePassphraseInfo {
 }
 impl_bytes!(SaePassphraseInfo);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct SsidInfoWithIndex {
@@ -412,7 +431,7 @@ pub struct SsidInfoWithIndex {
 }
 impl_bytes!(SsidInfoWithIndex);
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct EventMask {
@@ -429,7 +448,7 @@ impl EventMask {
 }
 
 /// Parameters for a wifi scan
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C)]
 pub struct ScanParams {
@@ -451,7 +470,7 @@ pub struct ScanParams {
 impl_bytes!(ScanParams);
 
 /// Wifi Scan Results Header, followed by `bss_count` `BssInfo`
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 // #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C, packed(2))]
 pub struct ScanResults {
@@ -481,7 +500,7 @@ impl ScanResults {
 }
 
 /// Wifi Scan Result
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 // #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[repr(C, packed(2))]
 #[non_exhaustive]
@@ -534,13 +553,50 @@ pub struct BssInfo {
     pub basic_mcs: [u8; 16],
     /// Information Elements (IE) offset.
     pub ie_offset: u16,
+    // The firmware's record (`wl_bss_info_t` v109, brcmfmac's `brcmf_bss_info_le`) is laid out
+    // with natural alignment, so two bytes of padding sit between `ie_offset` (at 116) and
+    // the 4-byte-aligned `ie_length` (at 120). `packed(2)` would otherwise put `ie_length`
+    // at 118 and read the padding plus half of the real value.
+    reserved6: [u8; 2],
     /// Length of Information Elements (IE) in bytes.
     pub ie_length: u32,
     /// Average signal-to-noise (SNR) ratio during frame reception.
     pub snr: i16,
+    // Tail padding: the C struct is 4-byte aligned, so its size is 128, not 126. (A CYW43439
+    // also reports `ie_offset` 128 for these records.)
+    reserved7: [u8; 2],
     // there will be more stuff here
 }
 impl_bytes!(BssInfo);
+
+#[cfg(test)]
+mod bss_info_layout_tests {
+    use aligned::{A4, Aligned};
+
+    use super::*;
+
+    #[test]
+    fn matches_brcmf_bss_info_le_layout() {
+        // Offsets of brcmf_bss_info_le (Linux brcmfmac fwil_types.h), which is not packed.
+        assert_eq!(core::mem::offset_of!(BssInfo, ie_offset), 116);
+        assert_eq!(core::mem::offset_of!(BssInfo, ie_length), 120);
+        assert_eq!(core::mem::offset_of!(BssInfo, snr), 124);
+        // sizeof(brcmf_bss_info_le) is 128.
+        assert_eq!(BssInfo::SIZE, 128);
+    }
+
+    #[test]
+    fn reads_ie_length_from_byte_120() {
+        // A v109 record laid out like brcmf_bss_info_le: ie_offset 128, ie_length 332, snr 25.
+        let mut buf: Aligned<A4, [u8; 128]> = Aligned([0; 128]);
+        buf[116..118].copy_from_slice(&128u16.to_le_bytes());
+        buf[120..124].copy_from_slice(&332u32.to_le_bytes());
+        buf[124..126].copy_from_slice(&25i16.to_le_bytes());
+        let bss = BssInfo::parse(&mut buf[..]).unwrap().clone();
+        let (ie_offset, ie_length, snr) = (bss.ie_offset, bss.ie_length, bss.snr);
+        assert_eq!((ie_offset, ie_length, snr), (128, 332, 25));
+    }
+}
 
 impl BssInfo {
     pub(crate) fn parse(packet: &mut [u8]) -> Option<&mut Self> {

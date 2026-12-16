@@ -4,22 +4,22 @@
 
 use core::future::{Future, poll_fn};
 use core::marker::PhantomData;
+use core::mem::DropGuard;
 use core::ptr;
 use core::task::Poll;
 
-use embassy_hal_internal::drop::OnDrop;
 use embassy_hal_internal::{Peri, PeripheralType};
 use embassy_sync::waitqueue::AtomicWaker;
 use embedded_storage::nor_flash::{ErrorType, NorFlash, NorFlashError, NorFlashErrorKind, ReadNorFlash};
 
-use crate::gpio::{self, Pin as GpioPin};
+use crate::gpio::Flex;
 use crate::interrupt::typelevel::Interrupt;
 use crate::pac::gpio::vals as gpiovals;
 use crate::pac::qspi::vals;
 pub use crate::pac::qspi::vals::{
     Addrmode as AddressMode, Ppsize as WritePageSize, Readoc as ReadOpcode, Spimode as SpiMode, Writeoc as WriteOpcode,
 };
-use crate::{interrupt, pac};
+use crate::{gpio, interrupt, pac};
 
 /// Deep power-down config.
 pub struct DeepPowerDownConfig {
@@ -95,16 +95,16 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            read_opcode: ReadOpcode::READ4IO,
-            write_opcode: WriteOpcode::PP4IO,
+            read_opcode: ReadOpcode::Read4io,
+            write_opcode: WriteOpcode::Pp4io,
             xip_offset: 0,
-            write_page_size: WritePageSize::_256BYTES,
+            write_page_size: WritePageSize::_256bytes,
             deep_power_down: None,
             frequency: Frequency::M8,
             sck_delay: 80,
             rx_delay: 2,
-            spi_mode: SpiMode::MODE0,
-            address_mode: AddressMode::_24BIT,
+            spi_mode: SpiMode::Mode0,
+            address_mode: AddressMode::_24bit,
             capacity: 0,
         }
     }
@@ -119,6 +119,16 @@ pub enum Error {
     OutOfBounds,
     // TODO add "not in data memory" error and check for it
 }
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OutOfBounds => f.write_str("out of bounds"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
 
 /// Interrupt handler.
 pub struct InterruptHandler<T: Instance> {
@@ -150,27 +160,30 @@ impl<'d> Qspi<'d> {
     /// Create a new QSPI driver.
     pub fn new<T: Instance>(
         _qspi: Peri<'d, T>,
+        sck: Peri<'d, impl SckPin<T>>,
+        csn: Peri<'d, impl CsPin<T>>,
+        io0: Peri<'d, impl Io0Pin<T>>,
+        io1: Peri<'d, impl Io1Pin<T>>,
+        io2: Peri<'d, impl Io2Pin<T>>,
+        io3: Peri<'d, impl Io3Pin<T>>,
         _irq: impl interrupt::typelevel::Binding<T::Interrupt, InterruptHandler<T>> + 'd,
-        sck: Peri<'d, impl GpioPin>,
-        csn: Peri<'d, impl GpioPin>,
-        io0: Peri<'d, impl GpioPin>,
-        io1: Peri<'d, impl GpioPin>,
-        io2: Peri<'d, impl GpioPin>,
-        io3: Peri<'d, impl GpioPin>,
         config: Config,
     ) -> Self {
         let r = T::regs();
 
         macro_rules! config_pin {
             ($pin:ident) => {
+                let mut $pin = Flex::new($pin);
                 $pin.set_high();
-                $pin.conf().write(|w| {
-                    w.set_dir(gpiovals::Dir::OUTPUT);
-                    w.set_drive(gpiovals::Drive::H0H1);
+                $pin.set_cnf(|w| {
+                    w.set_dir(gpiovals::Dir::Output);
+                    w.set_drive(gpiovals::Drive::H0h1);
                     #[cfg(all(feature = "_nrf5340", feature = "_s"))]
-                    w.set_mcusel(gpiovals::Mcusel::PERIPHERAL);
+                    w.set_mcusel(gpiovals::Mcusel::Peripheral);
                 });
                 r.psel().$pin().write_value($pin.psel_bits());
+                // Disconnected on drop by reading back PSEL (except CSN).
+                $pin.persist();
             };
         }
 
@@ -235,7 +248,7 @@ impl<'d> Qspi<'d> {
 
     /// Do a custom QSPI instruction.
     pub async fn custom_instruction(&mut self, opcode: u8, req: &[u8], resp: &mut [u8]) -> Result<(), Error> {
-        let ondrop = OnDrop::new(Self::blocking_wait_ready);
+        let ondrop = DropGuard::new((), |()| Self::blocking_wait_ready());
 
         let len = core::cmp::max(req.len(), resp.len()) as u8;
         self.custom_instruction_start(opcode, req, len)?;
@@ -244,7 +257,7 @@ impl<'d> Qspi<'d> {
 
         self.custom_instruction_finish(resp)?;
 
-        ondrop.defuse();
+        DropGuard::dismiss(ondrop);
 
         Ok(())
     }
@@ -373,7 +386,7 @@ impl<'d> Qspi<'d> {
         assert_eq!(address % 4096, 0);
 
         self.r.erase().ptr().write_value(address);
-        self.r.erase().len().write(|w| w.set_len(vals::Len::_4KB));
+        self.r.erase().len().write(|w| w.set_len(vals::Len::_4kb));
 
         self.r.events_ready().write_value(0);
         self.r.intenset().write(|w| w.set_ready(true));
@@ -393,12 +406,12 @@ impl<'d> Qspi<'d> {
             return Ok(());
         }
 
-        let ondrop = OnDrop::new(Self::blocking_wait_ready);
+        let ondrop = DropGuard::new((), |()| Self::blocking_wait_ready());
 
         self.start_read(address, data)?;
         self.wait_ready().await;
 
-        ondrop.defuse();
+        DropGuard::dismiss(ondrop);
 
         Ok(())
     }
@@ -414,12 +427,12 @@ impl<'d> Qspi<'d> {
             return Ok(());
         }
 
-        let ondrop = OnDrop::new(Self::blocking_wait_ready);
+        let ondrop = DropGuard::new((), |()| Self::blocking_wait_ready());
 
         self.start_write(address, data)?;
         self.wait_ready().await;
 
-        ondrop.defuse();
+        DropGuard::dismiss(ondrop);
 
         Ok(())
     }
@@ -474,12 +487,12 @@ impl<'d> Qspi<'d> {
             return Err(Error::OutOfBounds);
         }
 
-        let ondrop = OnDrop::new(Self::blocking_wait_ready);
+        let ondrop = DropGuard::new((), |()| Self::blocking_wait_ready());
 
         self.start_erase(address)?;
         self.wait_ready().await;
 
-        ondrop.defuse();
+        DropGuard::dismiss(ondrop);
 
         Ok(())
     }
@@ -661,6 +674,42 @@ pub trait Instance: SealedInstance + PeripheralType + 'static + Send {
     /// Interrupt for this peripheral.
     type Interrupt: interrupt::typelevel::Interrupt;
 }
+
+pin_trait!(
+    /// SCK pin trait.
+    SckPin,
+    Instance
+);
+
+pin_trait!(
+    /// CS pin trait.
+    CsPin,
+    Instance
+);
+
+pin_trait!(
+    /// IO0 pin trait.
+    Io0Pin,
+    Instance
+);
+
+pin_trait!(
+    /// IO1 pin trait.
+    Io1Pin,
+    Instance
+);
+
+pin_trait!(
+    /// IO2 pin trait.
+    Io2Pin,
+    Instance
+);
+
+pin_trait!(
+    /// IO3 pin trait.
+    Io3Pin,
+    Instance
+);
 
 macro_rules! impl_qspi {
     ($type:ident, $pac_type:ident, $irq:ident) => {

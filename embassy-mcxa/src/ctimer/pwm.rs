@@ -6,7 +6,6 @@ use embedded_hal_1::pwm::{Error, ErrorKind, ErrorType};
 
 use super::{AnyChannel, CTimer, CTimerChannel, Channel, Info, Instance, OutputPin};
 use crate::gpio::{AnyPin, SealedPin};
-use crate::pac::ctimer::vals::{Mri, Mrr, Mrrl, Mrs, Pwmen};
 
 /// PWM error.
 #[derive(Debug)]
@@ -76,16 +75,16 @@ impl<'d> Pwm<'d> {
     fn set_pwm_mode(&self) {
         self.info.regs().pwmc().modify(|w| match self.duty_ch.number() {
             Channel::Zero => {
-                w.set_pwmen0(Pwmen::PWM);
+                w.set_pwmen0(true);
             }
             Channel::One => {
-                w.set_pwmen1(Pwmen::PWM);
+                w.set_pwmen1(true);
             }
             Channel::Two => {
-                w.set_pwmen2(Pwmen::PWM);
+                w.set_pwmen2(true);
             }
             Channel::Three => {
-                w.set_pwmen3(Pwmen::PWM);
+                w.set_pwmen3(true);
             }
         });
     }
@@ -95,39 +94,39 @@ impl<'d> Pwm<'d> {
             // Clear stop, reset, and interrupt bits for the PWM channel
             match self.duty_ch.number() {
                 Channel::Zero => {
-                    w.set_mr0i(Mri::MRI0);
-                    w.set_mr0r(Mrr::MRR0);
-                    w.set_mr0s(Mrs::MRS0);
+                    w.set_mr0i(false);
+                    w.set_mr0r(false);
+                    w.set_mr0s(false);
                 }
                 Channel::One => {
-                    w.set_mr1i(Mri::MRI0);
-                    w.set_mr1r(Mrr::MRR0);
-                    w.set_mr1s(Mrs::MRS0);
+                    w.set_mr1i(false);
+                    w.set_mr1r(false);
+                    w.set_mr1s(false);
                 }
                 Channel::Two => {
-                    w.set_mr2i(Mri::MRI0);
-                    w.set_mr2r(Mrr::MRR0);
-                    w.set_mr2s(Mrs::MRS0);
+                    w.set_mr2i(false);
+                    w.set_mr2r(false);
+                    w.set_mr2s(false);
                 }
                 Channel::Three => {
-                    w.set_mr3i(Mri::MRI0);
-                    w.set_mr3r(Mrr::MRR0);
-                    w.set_mr3s(Mrs::MRS0);
+                    w.set_mr3i(false);
+                    w.set_mr3r(false);
+                    w.set_mr3s(false);
                 }
             }
 
             match self.duty_ch.number() {
                 Channel::Zero => {
-                    w.set_mr0rl(Mrrl::MRRL1);
+                    w.set_mr0rl(true);
                 }
                 Channel::One => {
-                    w.set_mr1rl(Mrrl::MRRL1);
+                    w.set_mr1rl(true);
                 }
                 Channel::Two => {
-                    w.set_mr2rl(Mrrl::MRRL1);
+                    w.set_mr2rl(true);
                 }
                 Channel::Three => {
-                    w.set_mr3rl(Mrrl::MRRL1);
+                    w.set_mr3rl(true);
                 }
             }
         });
@@ -202,30 +201,34 @@ impl<'d> SinglePwm<'d> {
 
         self.pwm.info.regs().mcr().modify(|w| match self.period_ch.number() {
             Channel::Zero => {
-                w.set_mr0r(Mrr::MRR1);
+                w.set_mr0r(true);
             }
             Channel::One => {
-                w.set_mr1r(Mrr::MRR1);
+                w.set_mr1r(true);
             }
             Channel::Two => {
-                w.set_mr2r(Mrr::MRR1);
+                w.set_mr2r(true);
             }
             Channel::Three => {
-                w.set_mr3r(Mrr::MRR1);
+                w.set_mr3r(true);
             }
         });
 
         // Configure PWM period
-        let period = self.pwm.source_freq / u32::from(self.pwm.pwm_freq) - 1;
-        self.pwm.max_period = period as u16;
+        // MR uses period_ticks - 1 because the counter includes zero. The duty
+        // range includes period_ticks so 0% can use an unreachable match value.
+        let period_ticks = self.pwm.source_freq / u32::from(self.pwm.pwm_freq);
+        let max_duty = u16::try_from(period_ticks).map_err(|_| PwmError::InvalidDutyCycle)?;
+        let period_match = period_ticks - 1;
+        self.pwm.max_period = max_duty;
         self.pwm
             .info
             .regs()
             .mr(self.period_ch.number().into())
-            .write(|w| w.set_match_(period));
+            .write(|w| w.set_match_(period_match));
 
         // Configure PWM duty cycle
-        let duty_cycle = ((period + 1) * (100 - u32::from(config.duty_cycle))) / 100;
+        let duty_cycle = ((period_ticks) * (100 - u32::from(config.duty_cycle))) / 100;
         self.pwm.configure_duty_cycle(duty_cycle);
 
         // Start CTimer
@@ -311,33 +314,36 @@ impl<'d> DualPwm<'d> {
 
         self.pwm0.info.regs().mcr().modify(|w| match self.period_ch.number() {
             Channel::Zero => {
-                w.set_mr0r(Mrr::MRR1);
+                w.set_mr0r(true);
             }
             Channel::One => {
-                w.set_mr1r(Mrr::MRR1);
+                w.set_mr1r(true);
             }
             Channel::Two => {
-                w.set_mr2r(Mrr::MRR1);
+                w.set_mr2r(true);
             }
             Channel::Three => {
-                w.set_mr3r(Mrr::MRR1);
+                w.set_mr3r(true);
             }
         });
 
-        // Configure PWM period
-        let period = self.pwm0.source_freq / u32::from(self.pwm0.pwm_freq) - 1;
+        // MR uses period_ticks - 1 because the counter includes zero. The duty
+        // range includes period_ticks so 0% can use an unreachable match value.
+        let period_ticks = self.pwm0.source_freq / u32::from(self.pwm0.pwm_freq);
+        let max_duty = u16::try_from(period_ticks).map_err(|_| PwmError::InvalidDutyCycle)?;
+        let period_match = period_ticks - 1;
 
-        self.pwm0.max_period = period as u16;
-        self.pwm1.max_period = period as u16;
+        self.pwm0.max_period = max_duty;
+        self.pwm1.max_period = max_duty;
 
         self.pwm0
             .info
             .regs()
             .mr(self.period_ch.number().into())
-            .write(|w| w.set_match_(period));
+            .write(|w| w.set_match_(period_match));
 
         // Configure PWM duty cycle
-        let duty_cycle = ((period + 1) * (100 - u32::from(config.duty_cycle))) / 100;
+        let duty_cycle = (period_ticks * (100 - u32::from(config.duty_cycle))) / 100;
         self.pwm0.configure_duty_cycle(duty_cycle);
         self.pwm1.configure_duty_cycle(duty_cycle);
 
@@ -447,34 +453,37 @@ impl<'d> TriplePwm<'d> {
 
         self.pwm0.info.regs().mcr().modify(|w| match self.period_ch.number() {
             Channel::Zero => {
-                w.set_mr0r(Mrr::MRR1);
+                w.set_mr0r(true);
             }
             Channel::One => {
-                w.set_mr1r(Mrr::MRR1);
+                w.set_mr1r(true);
             }
             Channel::Two => {
-                w.set_mr2r(Mrr::MRR1);
+                w.set_mr2r(true);
             }
             Channel::Three => {
-                w.set_mr3r(Mrr::MRR1);
+                w.set_mr3r(true);
             }
         });
 
-        // Configure PWM period
-        let period = self.pwm0.source_freq / u32::from(self.pwm0.pwm_freq) - 1;
+        // MR uses period_ticks - 1 because the counter includes zero. The duty
+        // range includes period_ticks so 0% can use an unreachable match value.
+        let period_ticks = self.pwm0.source_freq / u32::from(self.pwm0.pwm_freq);
+        let max_duty = u16::try_from(period_ticks).map_err(|_| PwmError::InvalidDutyCycle)?;
+        let period_match = period_ticks - 1;
 
-        self.pwm0.max_period = period as u16;
-        self.pwm1.max_period = period as u16;
-        self.pwm2.max_period = period as u16;
+        self.pwm0.max_period = max_duty;
+        self.pwm1.max_period = max_duty;
+        self.pwm2.max_period = max_duty;
 
         self.pwm0
             .info
             .regs()
             .mr(self.period_ch.number().into())
-            .write(|w| w.set_match_(period));
+            .write(|w| w.set_match_(period_match));
 
         // Configure PWM duty cycle
-        let duty_cycle = ((period + 1) * (100 - u32::from(config.duty_cycle))) / 100;
+        let duty_cycle = (period_ticks * (100 - u32::from(config.duty_cycle))) / 100;
         self.pwm0.configure_duty_cycle(duty_cycle);
         self.pwm1.configure_duty_cycle(duty_cycle);
         self.pwm2.configure_duty_cycle(duty_cycle);
@@ -532,228 +541,32 @@ impl<'d> SetDutyCycle for Pwm<'d> {
     }
 }
 
-trait SealedValidMatchConfig {}
+pub(crate) trait SealedValidMatchConfig {}
 
 /// Valid match channel + pin configuration marker trait
 #[allow(private_bounds)]
 pub trait ValidMatchConfig: SealedValidMatchConfig {}
 
-macro_rules! impl_valid_match {
-    ($peri:ident, $ch:ident, $pin:ident, $n:literal) => {
-        impl SealedValidMatchConfig
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_ctimer_match {
+    ($peri:ident, $ch:ident, $pin:ident) => {
+        impl $crate::ctimer::pwm::SealedValidMatchConfig
             for (
-                crate::peripherals::$peri,
-                crate::peripherals::$ch,
-                crate::peripherals::$pin,
+                $crate::peripherals::$peri,
+                $crate::peripherals::$ch,
+                $crate::peripherals::$pin,
             )
         {
         }
 
-        impl ValidMatchConfig
+        impl $crate::ctimer::pwm::ValidMatchConfig
             for (
-                crate::peripherals::$peri,
-                crate::peripherals::$ch,
-                crate::peripherals::$pin,
+                $crate::peripherals::$peri,
+                $crate::peripherals::$ch,
+                $crate::peripherals::$pin,
             )
         {
         }
     };
-}
-
-#[cfg(feature = "mcxa2xx")]
-mod mcxa2xx {
-    use super::*;
-
-    // CTIMER0 match channels
-    #[cfg(feature = "swd-swo-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_2, 0);
-    #[cfg(feature = "jtag-extras-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_3, 1);
-
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_16, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_17, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P0_18, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P0_19, 3);
-
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_22, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_23, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P1_0, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P1_1, 3);
-
-    #[cfg(feature = "sosc-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P3_30, 2);
-    #[cfg(feature = "sosc-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P3_31, 3);
-
-    // CTIMER1 match channels
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P1_2, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P1_3, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P1_4, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P1_5, 3);
-
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P2_4, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P2_5, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P2_6, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P2_7, 3);
-
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P3_10, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P3_11, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P3_12, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P3_13, 3);
-
-    // CTIMER2 match channels
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P1_10, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P1_11, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P1_12, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P1_13, 3);
-
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P2_0, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P2_1, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P2_2, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P2_3, 3);
-
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P2_20, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P2_21, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P2_23, 3);
-
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P3_18, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P3_19, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P3_20, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P3_21, 3);
-
-    // CTIMER3 match channels
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P1_14, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P1_15, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P2_10, 2);
-    impl_valid_match!(CTIMER3, CTIMER3_CH3, P2_11, 3);
-
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P2_16, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P2_17, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P2_19, 3);
-
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P3_27, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P3_28, 2);
-    #[cfg(feature = "dangerous-reset-as-gpio")]
-    impl_valid_match!(CTIMER3, CTIMER3_CH3, P3_29, 3);
-
-    // CTIMER4 match channels
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P1_6, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P1_7, 1);
-
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P2_12, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P2_13, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P2_15, 3);
-
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P3_2, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH2, P3_6, 2);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P3_7, 3);
-
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P4_2, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P4_3, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH2, P4_4, 2);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P4_5, 3);
-}
-
-#[cfg(feature = "mcxa5xx")]
-mod mcxa5xx {
-    use super::*;
-
-    // CTIMER0 match channels
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_16, 0);
-    #[cfg(feature = "swd-swo-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_2, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_22, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P0_24, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH0, P2_12, 0);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_17, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_23, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_25, 1);
-    #[cfg(feature = "jtag-extras-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P0_3, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH1, P2_13, 1);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P0_12, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P0_18, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P0_26, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P0_4, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P1_0, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P1_8, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P2_15, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P2_16, 2);
-    #[cfg(feature = "sosc-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH2, P3_30, 2);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P0_13, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P0_19, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P0_27, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P0_5, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P1_1, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P1_9, 3);
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P2_17, 3);
-    #[cfg(feature = "sosc-as-gpio")]
-    impl_valid_match!(CTIMER0, CTIMER0_CH3, P3_31, 3);
-
-    // CTIMER1 match channels
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P1_2, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P1_3, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P1_4, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P1_5, 3);
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P2_4, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P2_5, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P2_6, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH0, P3_10, 0);
-    impl_valid_match!(CTIMER1, CTIMER1_CH1, P3_11, 1);
-    impl_valid_match!(CTIMER1, CTIMER1_CH2, P3_12, 2);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P2_7, 3);
-    impl_valid_match!(CTIMER1, CTIMER1_CH3, P3_13, 3);
-
-    // CTIMER2 match channels
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P1_10, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P2_0, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P2_20, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH0, P3_18, 0);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P1_11, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P2_1, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P2_21, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH1, P3_19, 1);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P1_12, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P2_2, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P2_22, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH2, P3_20, 2);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P1_13, 3);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P2_23, 3);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P2_3, 3);
-    impl_valid_match!(CTIMER2, CTIMER2_CH3, P3_21, 3);
-
-    // CTIMER3 match channels
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P1_14, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P1_18, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P2_16, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH0, P2_8, 0);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P1_15, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P1_19, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P2_17, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P2_9, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH1, P3_27, 1);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P2_10, 2);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P2_18, 2);
-    impl_valid_match!(CTIMER3, CTIMER3_CH2, P3_28, 2);
-    impl_valid_match!(CTIMER3, CTIMER3_CH3, P2_11, 3);
-    impl_valid_match!(CTIMER3, CTIMER3_CH3, P2_19, 3);
-    #[cfg(feature = "dangerous-reset-as-gpio")]
-    impl_valid_match!(CTIMER3, CTIMER3_CH3, P3_29, 3);
-
-    // CTIMER4 match channels
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P1_6, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P2_12, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P3_2, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH0, P4_2, 0);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P1_7, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P2_13, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P3_3, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH1, P4_3, 1);
-    impl_valid_match!(CTIMER4, CTIMER4_CH2, P2_14, 2);
-    impl_valid_match!(CTIMER4, CTIMER4_CH2, P3_6, 2);
-    impl_valid_match!(CTIMER4, CTIMER4_CH2, P4_4, 2);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P2_15, 3);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P3_7, 3);
-    impl_valid_match!(CTIMER4, CTIMER4_CH3, P4_5, 3);
 }

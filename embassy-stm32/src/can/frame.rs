@@ -1,5 +1,4 @@
 //! Definition for CAN Frames
-use bit_field::BitField;
 
 use crate::can::enums::FrameCreateError;
 
@@ -40,17 +39,13 @@ impl Header {
 
     /// Create new CAN Header
     pub fn new(id: embedded_can::Id, len: u8, rtr: bool) -> Header {
-        let mut flags = 0u8;
-        flags.set_bit(Self::FLAG_RTR, rtr);
+        let flags = (rtr as u8) << Self::FLAG_RTR;
         Header { id, len, flags }
     }
 
     /// Create new CAN FD Header
     pub fn new_fd(id: embedded_can::Id, len: u8, rtr: bool, brs: bool) -> Header {
-        let mut flags = 0u8;
-        flags.set_bit(Self::FLAG_RTR, rtr);
-        flags.set_bit(Self::FLAG_FDCAN, true);
-        flags.set_bit(Self::FLAG_BRS, brs);
+        let flags = (rtr as u8) << Self::FLAG_RTR | 1 << Self::FLAG_FDCAN | (brs as u8) << Self::FLAG_BRS;
         Header { id, len, flags }
     }
 
@@ -71,17 +66,17 @@ impl Header {
 
     /// Is remote frame
     pub fn rtr(&self) -> bool {
-        self.flags.get_bit(Self::FLAG_RTR)
+        self.flags & (1 << Self::FLAG_RTR) != 0
     }
 
     /// Request/is FDCAN frame
     pub fn fdcan(&self) -> bool {
-        self.flags.get_bit(Self::FLAG_FDCAN)
+        self.flags & (1 << Self::FLAG_FDCAN) != 0
     }
 
     /// Request/is Flexible Data Rate
     pub fn bit_rate_switching(&self) -> bool {
-        self.flags.get_bit(Self::FLAG_BRS)
+        self.flags & (1 << Self::FLAG_BRS) != 0
     }
 
     /// Get priority of frame
@@ -164,8 +159,11 @@ pub struct Frame {
 impl Frame {
     /// Create a new CAN classic Frame
     pub fn new(can_header: Header, raw_data: &[u8]) -> Result<Self, FrameCreateError> {
+        if can_header.len() as usize > raw_data.len() {
+            return Err(FrameCreateError::NotEnoughData);
+        }
         let data = ClassicData::new(raw_data)?;
-        Ok(Frame { can_header, data: data })
+        Ok(Frame { can_header, data })
     }
 
     /// Creates a new data frame.
@@ -241,18 +239,12 @@ impl Frame {
 impl embedded_can::Frame for Frame {
     fn new(id: impl Into<embedded_can::Id>, raw_data: &[u8]) -> Option<Self> {
         let frameopt = Frame::new(Header::new(id.into(), raw_data.len() as u8, false), raw_data);
-        match frameopt {
-            Ok(frame) => Some(frame),
-            Err(_) => None,
-        }
+        frameopt.ok()
     }
     fn new_remote(id: impl Into<embedded_can::Id>, len: usize) -> Option<Self> {
         if len <= 8 {
             let frameopt = Frame::new(Header::new(id.into(), len as u8, true), &[0; 8]);
-            match frameopt {
-                Ok(frame) => Some(frame),
-                Err(_) => None,
-            }
+            frameopt.ok()
         } else {
             None
         }
@@ -273,7 +265,7 @@ impl embedded_can::Frame for Frame {
         self.can_header.len as usize
     }
     fn data(&self) -> &[u8] {
-        &self.data()
+        self.data()
     }
 }
 
@@ -375,14 +367,24 @@ pub struct FdFrame {
 impl FdFrame {
     /// Create a new CAN classic Frame
     pub fn new(can_header: Header, raw_data: &[u8]) -> Result<Self, FrameCreateError> {
-        let data = FdData::new(raw_data)?;
-        Ok(FdFrame { can_header, data })
+        if !FdData::is_valid_len(raw_data.len()) {
+            return Err(FrameCreateError::InvalidDataLength);
+        }
+        if can_header.len() as usize > raw_data.len() {
+            return Err(FrameCreateError::NotEnoughData);
+        }
+        let mut frame = FdFrame {
+            can_header,
+            data: FdData::empty(),
+        };
+        frame.data.bytes[..raw_data.len()].copy_from_slice(raw_data);
+        Ok(frame)
     }
 
     /// Create new extended frame
     pub fn new_extended(raw_id: u32, raw_data: &[u8]) -> Result<Self, FrameCreateError> {
         if let Some(id) = embedded_can::ExtendedId::new(raw_id) {
-            Self::new(Header::new(id.into(), raw_data.len() as u8, false), raw_data)
+            Self::new(Header::new_fd(id.into(), raw_data.len() as u8, false, true), raw_data)
         } else {
             Err(FrameCreateError::InvalidCanId)
         }
@@ -391,7 +393,7 @@ impl FdFrame {
     /// Create new standard frame
     pub fn new_standard(raw_id: u16, raw_data: &[u8]) -> Result<Self, FrameCreateError> {
         if let Some(id) = embedded_can::StandardId::new(raw_id) {
-            Self::new(Header::new(id.into(), raw_data.len() as u8, false), raw_data)
+            Self::new(Header::new_fd(id.into(), raw_data.len() as u8, false, true), raw_data)
         } else {
             Err(FrameCreateError::InvalidCanId)
         }
@@ -400,7 +402,7 @@ impl FdFrame {
     /// Create new remote frame
     pub fn new_remote(id: impl Into<embedded_can::Id>, len: usize) -> Result<Self, FrameCreateError> {
         if len <= 8 {
-            Self::new(Header::new(id.into(), len as u8, true), &[0; 8])
+            Self::new(Header::new_fd(id.into(), len as u8, true, true), &[0; 8])
         } else {
             Err(FrameCreateError::InvalidDataLength)
         }
@@ -425,21 +427,35 @@ impl FdFrame {
     pub fn data_mut(&mut self) -> &mut [u8] {
         &mut self.data.raw_mut()[..self.can_header.len as usize]
     }
+
+    #[cfg(any(can_fdcan_v1, can_fdcan_v2))]
+    pub(crate) const fn empty() -> Self {
+        FdFrame {
+            can_header: Header {
+                id: embedded_can::Id::Standard(embedded_can::StandardId::ZERO),
+                len: 0,
+                flags: 0,
+            },
+            data: FdData::empty(),
+        }
+    }
+
+    #[cfg(any(can_fdcan_v1, can_fdcan_v2))]
+    pub(crate) fn set_from_words(&mut self, header: Header, words: impl Iterator<Item = u32>) {
+        self.can_header = header;
+        for (dst, word) in self.data.bytes.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+    }
 }
 
 impl embedded_can::Frame for FdFrame {
     fn new(id: impl Into<embedded_can::Id>, raw_data: &[u8]) -> Option<Self> {
-        match FdFrame::new(Header::new_fd(id.into(), raw_data.len() as u8, false, true), raw_data) {
-            Ok(frame) => Some(frame),
-            Err(_) => None,
-        }
+        FdFrame::new(Header::new_fd(id.into(), raw_data.len() as u8, false, true), raw_data).ok()
     }
     fn new_remote(id: impl Into<embedded_can::Id>, len: usize) -> Option<Self> {
         if len <= 8 {
-            match FdFrame::new(Header::new_fd(id.into(), len as u8, true, true), &[0; 64]) {
-                Ok(frame) => Some(frame),
-                Err(_) => None,
-            }
+            FdFrame::new(Header::new_fd(id.into(), len as u8, true, true), &[0; 64]).ok()
         } else {
             None
         }
@@ -461,7 +477,7 @@ impl embedded_can::Frame for FdFrame {
         self.can_header.len as usize
     }
     fn data(&self) -> &[u8] {
-        &self.data()
+        self.data()
     }
 }
 
@@ -492,5 +508,32 @@ impl FdEnvelope {
     /// Convert into a tuple
     pub fn parts(self) -> (FdFrame, Timestamp) {
         (self.frame, self.ts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fd_frame_new_extended_has_fdcan_and_brs_flags() {
+        let frame = FdFrame::new_extended(0x12345, &[1, 2, 3]).unwrap();
+        assert!(frame.header().fdcan());
+        assert!(frame.header().bit_rate_switching());
+    }
+
+    #[test]
+    fn test_fd_frame_new_standard_has_fdcan_and_brs_flags() {
+        let frame = FdFrame::new_standard(0x123, &[1, 2, 3]).unwrap();
+        assert!(frame.header().fdcan());
+        assert!(frame.header().bit_rate_switching());
+    }
+
+    #[test]
+    fn test_fd_frame_new_remote_has_fdcan_and_brs_flags() {
+        let id = embedded_can::ExtendedId::new(0x1a2b3c).unwrap();
+        let frame = FdFrame::new_remote(id, 8).unwrap();
+        assert!(frame.header().fdcan());
+        assert!(frame.header().bit_rate_switching());
     }
 }

@@ -14,7 +14,6 @@ use embassy_sync::blocking_mutex::Mutex;
 use embassy_time::Duration;
 use embassy_usb::{Builder, msos};
 use embassy_usb_dfu::application::{DfuAttributes, DfuState, Handler, usb_dfu};
-use panic_reset as _;
 
 bind_interrupts!(struct Irqs {
     USB_OTG_HS => usb::InterruptHandler<peripherals::USB_OTG_HS>;
@@ -43,28 +42,28 @@ async fn main(_spawner: Spawner) {
     {
         use embassy_stm32::rcc::*;
         config.rcc.pll1 = Some(Pll {
-            source: PllSource::HSI,
-            prediv: PllPreDiv::DIV1,   // PLLM = 1 → HSI / 1 = 16 MHz
-            mul: PllMul::MUL30,        // PLLN = 30 → 16 MHz * 30 = 480 MHz VCO
-            divr: Some(PllDiv::DIV5),  // PLLR = 5 → 96 MHz (Sysclk)
-            divq: Some(PllDiv::DIV10), // PLLQ = 10 → 48 MHz
-            divp: Some(PllDiv::DIV30), // PLLP = 30 → 16 MHz (USB_OTG_HS)
+            source: PllSource::Hsi,
+            prediv: PllPreDiv::Div1,   // PLLM = 1 → HSI / 1 = 16 MHz
+            mul: PllMul::Mul30,        // PLLN = 30 → 16 MHz * 30 = 480 MHz VCO
+            divr: Some(PllDiv::Div5),  // PLLR = 5 → 96 MHz (Sysclk)
+            divq: Some(PllDiv::Div10), // PLLQ = 10 → 48 MHz
+            divp: Some(PllDiv::Div30), // PLLP = 30 → 16 MHz (USB_OTG_HS)
             frac: Some(0),             // Fractional part (disabled)
         });
 
-        config.rcc.ahb_pre = AHBPrescaler::DIV1;
-        config.rcc.apb1_pre = APBPrescaler::DIV1;
-        config.rcc.apb2_pre = APBPrescaler::DIV1;
-        config.rcc.apb7_pre = APBPrescaler::DIV1;
-        config.rcc.ahb5_pre = AHB5Prescaler::DIV4;
+        config.rcc.ahb_pre = AHBPrescaler::Div1;
+        config.rcc.apb1_pre = APBPrescaler::Div1;
+        config.rcc.apb2_pre = APBPrescaler::Div1;
+        config.rcc.apb7_pre = APBPrescaler::Div1;
+        config.rcc.ahb5_pre = AHB5Prescaler::Div4;
 
-        config.rcc.voltage_scale = VoltageScale::RANGE1;
-        config.rcc.mux.otghssel = mux::Otghssel::PLL1_P;
-        config.rcc.sys = Sysclk::PLL1_R;
+        config.rcc.voltage_scale = VoltageScale::Range1;
+        config.rcc.mux.otghssel = mux::Otghssel::Pll1P;
+        config.rcc.sys = Sysclk::Pll1R;
     }
 
     let p = embassy_stm32::init(config);
-    let flash = Flash::new_blocking(p.FLASH);
+    let flash = Flash::new_blocking(p.FLASH, Default::default());
     let flash = Mutex::new(RefCell::new(flash));
 
     let config = FirmwareUpdaterConfig::from_linkerfile_blocking(&flash, &flash);
@@ -77,7 +76,7 @@ async fn main(_spawner: Spawner) {
     let mut config = embassy_stm32::usb::Config::default();
     config.vbus_detection = false;
 
-    let driver = Driver::new_hs(p.USB_OTG_HS, Irqs, p.PD6, p.PD7, &mut ep_out_buffer, config);
+    let driver = Driver::new_hs(p.USB_OTG_HS, p.PD6, p.PD7, Irqs, &mut ep_out_buffer, config);
     let mut config = embassy_usb::Config::new(0xc0de, 0xcafe);
     config.manufacturer = Some("Embassy");
     config.product = Some("USB-DFU Runtime example");
@@ -124,4 +123,9 @@ async fn main(_spawner: Spawner) {
 
     let mut dev = builder.build();
     dev.run().await
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    cortex_m::peripheral::SCB::sys_reset();
 }

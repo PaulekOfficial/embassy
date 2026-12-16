@@ -1,0 +1,15 @@
+[workspace]
+members = ["fsbl", "app"]
+resolver = "2"
+
+[profile.dev]
+codegen-units = 1
+debug = 2
+debug-assertions = true
+incremental = false
+opt-level = 'z'
+overflow-checks = true
+
+[profile.release]
+debug = 2
+opt-level = "s"

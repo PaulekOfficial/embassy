@@ -184,6 +184,15 @@ macro_rules! error {
     };
 }
 
+#[collapse_debuginfo(yes)]
+macro_rules! err {
+    ($s:literal $(, $x:expr)* $(,)?) => {{
+        error!($s $(, $x)*);
+
+        Err(crate::Error)
+    }};
+}
+
 #[cfg(feature = "defmt")]
 #[collapse_debuginfo(yes)]
 macro_rules! unwrap {
@@ -191,6 +200,16 @@ macro_rules! unwrap {
         ::defmt::unwrap!($($x)*)
     };
 }
+
+#[cfg(feature = "defmt")]
+pub trait Debuggable: Debug + defmt::Format {}
+#[cfg(feature = "defmt")]
+impl<T: Debug + defmt::Format> Debuggable for T {}
+
+#[cfg(not(feature = "defmt"))]
+pub trait Debuggable: Debug {}
+#[cfg(not(feature = "defmt"))]
+impl<T: Debug> Debuggable for T {}
 
 #[cfg(not(feature = "defmt"))]
 #[collapse_debuginfo(yes)]

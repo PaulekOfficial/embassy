@@ -63,6 +63,7 @@
 //! // Set other parameters as needed...
 //! ```
 
+#[allow(unused_imports)]
 use core::arch::asm;
 use core::marker::PhantomData;
 #[cfg(feature = "rp2040")]
@@ -71,7 +72,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use pac::clocks::vals::*;
 
-use crate::gpio::{AnyPin, SealedPin};
+use crate::gpio::Flex;
+#[allow(unused_imports)]
 use crate::pac::common::{RW, Reg};
 use crate::{Peri, pac, reset};
 
@@ -134,17 +136,18 @@ static CLOCKS: Clocks = Clocks {
 #[repr(u8)]
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum PeriClkSrc {
     /// SYS.
-    Sys = ClkPeriCtrlAuxsrc::CLK_SYS as _,
+    Sys = ClkPeriCtrlAuxsrc::ClkSys as _,
     /// PLL SYS.
-    PllSys = ClkPeriCtrlAuxsrc::CLKSRC_PLL_SYS as _,
+    PllSys = ClkPeriCtrlAuxsrc::ClksrcPllSys as _,
     /// PLL USB.
-    PllUsb = ClkPeriCtrlAuxsrc::CLKSRC_PLL_USB as _,
+    PllUsb = ClkPeriCtrlAuxsrc::ClksrcPllUsb as _,
     /// ROSC.
-    Rosc = ClkPeriCtrlAuxsrc::ROSC_CLKSRC_PH as _,
+    Rosc = ClkPeriCtrlAuxsrc::RoscClksrcPh as _,
     /// XOSC.
-    Xosc = ClkPeriCtrlAuxsrc::XOSC_CLKSRC as _,
+    Xosc = ClkPeriCtrlAuxsrc::XoscClksrc as _,
     // See above re gpin handling being commented out
     // Gpin0 = ClkPeriCtrlAuxsrc::CLKSRC_GPIN0 as _ ,
     // Gpin1 = ClkPeriCtrlAuxsrc::CLKSRC_GPIN1 as _ ,
@@ -273,6 +276,7 @@ impl CoreVoltage {
 
 /// Clock configuration.
 #[non_exhaustive]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct ClockConfig {
     /// Ring oscillator configuration.
     pub rosc: Option<RoscConfig>,
@@ -473,6 +477,7 @@ impl ClockConfig {
     /// To date the only officially documented core voltages (see Datasheet section 2.15.3.1. Instances) are:
     /// - Up to 133MHz: V1_10 (default)
     /// - Above 133MHz: V1_15, but in the context of the datasheet covering reaching up to 200Mhz
+    ///
     /// That way all other frequencies below 133MHz or above 200MHz are not explicitly documented and not covered here.
     /// In case You want to go below 133MHz or above 200MHz and want a different voltage, You will have to set that manually and with caution.
     ///
@@ -517,6 +522,7 @@ impl ClockConfig {
             };
         }
         #[cfg(feature = "_rp235x")]
+        #[allow(clippy::match_single_binding)]
         {
             config.core_voltage = match hz {
                 // There is no official support for running the chip on other core voltages and/or other clock speeds than the defaults.
@@ -560,6 +566,7 @@ impl ClockConfig {
     /// );
     /// ```
     #[cfg(feature = "rp2040")]
+    #[allow(clippy::field_reassign_with_default)]
     pub fn manual_pll(xosc_hz: u32, pll_config: PllConfig, core_voltage: CoreVoltage) -> Self {
         // Validate PLL parameters
         assert!(pll_config.is_valid(xosc_hz), "Invalid PLL parameters");
@@ -623,16 +630,17 @@ impl ClockConfig {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum RoscRange {
     /// Low range.
-    Low = pac::rosc::vals::FreqRange::LOW.0,
+    Low = pac::rosc::vals::FreqRange::Low.to_bits(),
     /// Medium range (1.33x low)
-    Medium = pac::rosc::vals::FreqRange::MEDIUM.0,
+    Medium = pac::rosc::vals::FreqRange::Medium.to_bits(),
     /// High range (2x low)
-    High = pac::rosc::vals::FreqRange::HIGH.0,
+    High = pac::rosc::vals::FreqRange::High.to_bits(),
     /// Too high. Should not be used.
-    TooHigh = pac::rosc::vals::FreqRange::TOOHIGH.0,
+    TooHigh = pac::rosc::vals::FreqRange::Toohigh.to_bits(),
 }
 
 /// On-chip ring oscillator configuration.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct RoscConfig {
     /// Final frequency of the oscillator, after the divider has been applied.
     /// The oscillator has a nominal frequency of 6.5MHz at medium range with
@@ -648,6 +656,7 @@ pub struct RoscConfig {
 }
 
 /// Crystal oscillator configuration.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct XoscConfig {
     /// Final frequency of the oscillator.
     pub hz: u32,
@@ -661,6 +670,7 @@ pub struct XoscConfig {
 
 /// PLL configuration.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct PllConfig {
     /// Reference divisor.
     pub refdiv: u8,
@@ -704,7 +714,7 @@ impl PllConfig {
         let ref_freq = input_hz / self.refdiv as u32;
 
         // Check reference frequency range
-        if ref_freq < 5_000_000 || ref_freq > 800_000_000 {
+        if !(5_000_000..=800_000_000).contains(&ref_freq) {
             return false;
         }
 
@@ -717,6 +727,7 @@ impl PllConfig {
 }
 
 /// Reference clock config.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct RefClkConfig {
     /// Reference clock source.
     pub src: RefClkSrc,
@@ -761,6 +772,7 @@ pub enum SysClkSrc {
 }
 
 /// SYS clock config.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SysClkConfig {
     /// SYS clock source.
     pub src: SysClkSrc,
@@ -785,19 +797,20 @@ pub struct SysClkConfig {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum UsbClkSrc {
     /// PLL USB.
-    PllUsb = ClkUsbCtrlAuxsrc::CLKSRC_PLL_USB as _,
+    PllUsb = ClkUsbCtrlAuxsrc::ClksrcPllUsb as _,
     /// PLL SYS.
-    PllSys = ClkUsbCtrlAuxsrc::CLKSRC_PLL_SYS as _,
+    PllSys = ClkUsbCtrlAuxsrc::ClksrcPllSys as _,
     /// ROSC.
-    Rosc = ClkUsbCtrlAuxsrc::ROSC_CLKSRC_PH as _,
+    Rosc = ClkUsbCtrlAuxsrc::RoscClksrcPh as _,
     /// XOSC.
-    Xosc = ClkUsbCtrlAuxsrc::XOSC_CLKSRC as _,
+    Xosc = ClkUsbCtrlAuxsrc::XoscClksrc as _,
     // See above re gpin handling being commented out
     // Gpin0 = ClkUsbCtrlAuxsrc::CLKSRC_GPIN0 as _ ,
     // Gpin1 = ClkUsbCtrlAuxsrc::CLKSRC_GPIN1 as _ ,
 }
 
 /// USB clock config.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct UsbClkConfig {
     /// USB clock source.
     pub src: UsbClkSrc,
@@ -814,19 +827,20 @@ pub struct UsbClkConfig {
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum AdcClkSrc {
     /// PLL USB.
-    PllUsb = ClkAdcCtrlAuxsrc::CLKSRC_PLL_USB as _,
+    PllUsb = ClkAdcCtrlAuxsrc::ClksrcPllUsb as _,
     /// PLL SYS.
-    PllSys = ClkAdcCtrlAuxsrc::CLKSRC_PLL_SYS as _,
+    PllSys = ClkAdcCtrlAuxsrc::ClksrcPllSys as _,
     /// ROSC.
-    Rosc = ClkAdcCtrlAuxsrc::ROSC_CLKSRC_PH as _,
+    Rosc = ClkAdcCtrlAuxsrc::RoscClksrcPh as _,
     /// XOSC.
-    Xosc = ClkAdcCtrlAuxsrc::XOSC_CLKSRC as _,
+    Xosc = ClkAdcCtrlAuxsrc::XoscClksrc as _,
     // See above re gpin handling being commented out
     // Gpin0 = ClkAdcCtrlAuxsrc::CLKSRC_GPIN0 as _ ,
     // Gpin1 = ClkAdcCtrlAuxsrc::CLKSRC_GPIN1 as _ ,
 }
 
 /// ADC clock config.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct AdcClkConfig {
     /// ADC clock source.
     pub src: AdcClkSrc,
@@ -844,13 +858,13 @@ pub struct AdcClkConfig {
 #[cfg(feature = "rp2040")]
 pub enum RtcClkSrc {
     /// PLL USB.
-    PllUsb = ClkRtcCtrlAuxsrc::CLKSRC_PLL_USB as _,
+    PllUsb = ClkRtcCtrlAuxsrc::ClksrcPllUsb as _,
     /// PLL SYS.
-    PllSys = ClkRtcCtrlAuxsrc::CLKSRC_PLL_SYS as _,
+    PllSys = ClkRtcCtrlAuxsrc::ClksrcPllSys as _,
     /// ROSC.
-    Rosc = ClkRtcCtrlAuxsrc::ROSC_CLKSRC_PH as _,
+    Rosc = ClkRtcCtrlAuxsrc::RoscClksrcPh as _,
     /// XOSC.
-    Xosc = ClkRtcCtrlAuxsrc::XOSC_CLKSRC as _,
+    Xosc = ClkRtcCtrlAuxsrc::XoscClksrc as _,
     // See above re gpin handling being commented out
     // Gpin0 = ClkRtcCtrlAuxsrc::CLKSRC_GPIN0 as _ ,
     // Gpin1 = ClkRtcCtrlAuxsrc::CLKSRC_GPIN1 as _ ,
@@ -858,6 +872,7 @@ pub enum RtcClkSrc {
 
 /// RTC clock config.
 #[cfg(feature = "rp2040")]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct RtcClkConfig {
     /// RTC clock source.
     pub src: RtcClkSrc,
@@ -915,7 +930,7 @@ fn find_pll_params(input_hz: u32, target_hz: u32) -> Option<PllConfig> {
                 let out_freq = vco_freq / (post_div1 * post_div2);
 
                 // Check if we get the exact target frequency without remainder
-                if out_freq == target_hz as u64 && (vco_freq % (post_div1 * post_div2) == 0) {
+                if out_freq == target_hz as u64 && vco_freq.is_multiple_of(post_div1 * post_div2) {
                     return Some(PllConfig {
                         refdiv: PLL_SYS_REFDIV,
                         fbdiv: fbdiv as u16,
@@ -941,11 +956,7 @@ fn find_pll_params(input_hz: u32, target_hz: u32) -> Option<PllConfig> {
         for post_div1 in (1..=7).rev() {
             for post_div2 in (1..=post_div1).rev() {
                 let out_freq = (vco_freq / (post_div1 * post_div2) as u64) as u32;
-                let diff = if out_freq > target_hz {
-                    out_freq - target_hz
-                } else {
-                    target_hz - out_freq
-                };
+                let diff = out_freq.abs_diff(target_hz);
 
                 // If this is closer to the target, save it
                 if diff < min_diff {
@@ -989,12 +1000,12 @@ pub(crate) unsafe fn init(config: ClockConfig) {
         .write_value(pac::clocks::regs::ClkSysResusCtrl(0));
 
     // Before we touch PLLs, switch sys and ref cleanly away from their aux sources.
-    c.clk_sys_ctrl().modify(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
+    c.clk_sys_ctrl().modify(|w| w.set_src(ClkSysCtrlSrc::ClkRef));
     #[cfg(feature = "rp2040")]
     while c.clk_sys_selected().read() != 1 {}
     #[cfg(feature = "_rp235x")]
     while c.clk_sys_selected().read() != pac::clocks::regs::ClkSysSelected(1) {}
-    c.clk_ref_ctrl().modify(|w| w.set_src(ClkRefCtrlSrc::ROSC_CLKSRC_PH));
+    c.clk_ref_ctrl().modify(|w| w.set_src(ClkRefCtrlSrc::RoscClksrcPh));
     #[cfg(feature = "rp2040")]
     while c.clk_ref_selected().read() != 1 {}
     #[cfg(feature = "_rp235x")]
@@ -1043,16 +1054,23 @@ pub(crate) unsafe fn init(config: ClockConfig) {
             #[cfg(feature = "rp2040")]
             vreg.vreg().modify(|w| w.set_vsel(target_vsel));
             #[cfg(feature = "_rp235x")]
-            // For rp235x changes to the voltage regulator are protected by a password, see datasheet section 6.4 Power Management (POWMAN) Registers
-            // The password is "5AFE" (0x5AFE), it must be set in the top 16 bits of the register
-            vreg.vreg().modify(|w| {
-                w.0 = (w.0 & 0x0000FFFF) | (0x5AFE << 16); // Set the password
-                w.set_vsel(target_vsel);
-                *w
-            });
+            {
+                // For rp235x changes to the voltage regulator are protected by a password, see datasheet section 6.4 Power Management (POWMAN) Registers
+                // The password is "5AFE" (0x5AFE), it must be set in the top 16 bits of the registers
+                // Unlock the VREG control interface, this cannot be locked after being unlocked
+                vreg.vreg_ctrl().modify(|w| {
+                    w.0 = (w.0 & 0x0000FFFF) | (0x5AFE << 16); // Password
+                    w.set_unlock(true);
+                });
+                // Set the regulator to the target voltage
+                vreg.vreg().modify(|w| {
+                    w.0 = (w.0 & 0x0000FFFF) | (0x5AFE << 16); // Password
+                    w.set_vsel(target_vsel);
+                });
+            }
 
             // Wait for the voltage to stabilize. Use the provided delay or default based on voltage
-            let settling_time_us = config.voltage_stabilization_delay_us.unwrap_or_else(|| {
+            let settling_time_us = config.voltage_stabilization_delay_us.unwrap_or({
                 match voltage {
                     CoreVoltage::V1_15 => 1000,                                           // 1ms for 1.15V
                     CoreVoltage::V1_20 | CoreVoltage::V1_25 | CoreVoltage::V1_30 => 2000, // 2ms for higher voltages
@@ -1112,16 +1130,17 @@ pub(crate) unsafe fn init(config: ClockConfig) {
     CLOCKS.pll_usb.store(pll_usb_freq, Ordering::Relaxed);
 
     let (ref_src, ref_aux, clk_ref_freq) = {
-        use {ClkRefCtrlAuxsrc as Aux, ClkRefCtrlSrc as Src};
+        use ClkRefCtrlAuxsrc as Aux;
+        use ClkRefCtrlSrc as Src;
         let div = config.ref_clk.div as u32;
-        assert!(div >= 1 && div <= 4);
+        assert!((1..=4).contains(&div));
         match config.ref_clk.src {
-            RefClkSrc::Xosc => (Src::XOSC_CLKSRC, Aux::CLKSRC_PLL_USB, xosc_freq / div),
-            RefClkSrc::Rosc => (Src::ROSC_CLKSRC_PH, Aux::CLKSRC_PLL_USB, rosc_freq / div),
-            RefClkSrc::PllUsb => (Src::CLKSRC_CLK_REF_AUX, Aux::CLKSRC_PLL_USB, pll_usb_freq / div),
+            RefClkSrc::Xosc => (Src::XoscClksrc, Aux::ClksrcPllUsb, xosc_freq / div),
+            RefClkSrc::Rosc => (Src::RoscClksrcPh, Aux::ClksrcPllUsb, rosc_freq / div),
+            RefClkSrc::PllUsb => (Src::ClksrcClkRefAux, Aux::ClksrcPllUsb, pll_usb_freq / div),
             // See above re gpin handling being commented out
-            // RefClkSrc::Gpin0 => (Src::CLKSRC_CLK_REF_AUX, Aux::CLKSRC_GPIN0, gpin0_freq / div),
-            // RefClkSrc::Gpin1 => (Src::CLKSRC_CLK_REF_AUX, Aux::CLKSRC_GPIN1, gpin1_freq / div),
+            // RefClkSrc::Gpin0 => (Src::ClksrcClkRefAux, Aux::CLKSRC_GPIN0, gpin0_freq / div),
+            // RefClkSrc::Gpin1 => (Src::ClksrcClkRefAux, Aux::CLKSRC_GPIN1, gpin1_freq / div),
         }
     };
     assert!(clk_ref_freq != 0);
@@ -1157,28 +1176,29 @@ pub(crate) unsafe fn init(config: ClockConfig) {
     }
 
     let (sys_src, sys_aux, clk_sys_freq) = {
-        use {ClkSysCtrlAuxsrc as Aux, ClkSysCtrlSrc as Src};
+        use ClkSysCtrlAuxsrc as Aux;
+        use ClkSysCtrlSrc as Src;
         let (src, aux, freq) = match config.sys_clk.src {
-            SysClkSrc::Ref => (Src::CLK_REF, Aux::CLKSRC_PLL_SYS, clk_ref_freq),
-            SysClkSrc::PllSys => (Src::CLKSRC_CLK_SYS_AUX, Aux::CLKSRC_PLL_SYS, pll_sys_freq),
-            SysClkSrc::PllUsb => (Src::CLKSRC_CLK_SYS_AUX, Aux::CLKSRC_PLL_USB, pll_usb_freq),
-            SysClkSrc::Rosc => (Src::CLKSRC_CLK_SYS_AUX, Aux::ROSC_CLKSRC, rosc_freq),
-            SysClkSrc::Xosc => (Src::CLKSRC_CLK_SYS_AUX, Aux::XOSC_CLKSRC, xosc_freq),
+            SysClkSrc::Ref => (Src::ClkRef, Aux::ClksrcPllSys, clk_ref_freq),
+            SysClkSrc::PllSys => (Src::ClksrcClkSysAux, Aux::ClksrcPllSys, pll_sys_freq),
+            SysClkSrc::PllUsb => (Src::ClksrcClkSysAux, Aux::ClksrcPllUsb, pll_usb_freq),
+            SysClkSrc::Rosc => (Src::ClksrcClkSysAux, Aux::RoscClksrc, rosc_freq),
+            SysClkSrc::Xosc => (Src::ClksrcClkSysAux, Aux::XoscClksrc, xosc_freq),
             // See above re gpin handling being commented out
-            // SysClkSrc::Gpin0 => (Src::CLKSRC_CLK_SYS_AUX, Aux::CLKSRC_GPIN0, gpin0_freq),
-            // SysClkSrc::Gpin1 => (Src::CLKSRC_CLK_SYS_AUX, Aux::CLKSRC_GPIN1, gpin1_freq),
+            // SysClkSrc::Gpin0 => (Src::ClksrcClkSysAux, Aux::CLKSRC_GPIN0, gpin0_freq),
+            // SysClkSrc::Gpin1 => (Src::ClksrcClkSysAux, Aux::CLKSRC_GPIN1, gpin1_freq),
         };
         let div = config.sys_clk.div_int as u64 * 256 + config.sys_clk.div_frac as u64;
         (src, aux, ((freq as u64 * 256) / div) as u32)
     };
     assert!(clk_sys_freq != 0);
     CLOCKS.sys.store(clk_sys_freq, Ordering::Relaxed);
-    if sys_src != ClkSysCtrlSrc::CLK_REF {
-        c.clk_sys_ctrl().write(|w| w.set_src(ClkSysCtrlSrc::CLK_REF));
+    if sys_src != ClkSysCtrlSrc::ClkRef {
+        c.clk_sys_ctrl().write(|w| w.set_src(ClkSysCtrlSrc::ClkRef));
         #[cfg(feature = "rp2040")]
-        while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::CLK_REF as u32) {}
+        while c.clk_sys_selected().read() != (1 << ClkSysCtrlSrc::ClkRef as u32) {}
         #[cfg(feature = "_rp235x")]
-        while c.clk_sys_selected().read() != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::CLK_REF as u32) {}
+        while c.clk_sys_selected().read() != pac::clocks::regs::ClkSysSelected(1 << ClkSysCtrlSrc::ClkRef as u32) {}
     }
     c.clk_sys_ctrl().write(|w| {
         w.set_auxsrc(sys_aux);
@@ -1317,7 +1337,7 @@ fn configure_rosc(config: RoscConfig) -> u32 {
     let p = pac::ROSC;
 
     p.freqa().write(|w| {
-        w.set_passwd(pac::rosc::vals::Passwd::PASS);
+        w.set_passwd(pac::rosc::vals::Passwd::Pass);
         w.set_ds0(config.drive_strength[0]);
         w.set_ds1(config.drive_strength[1]);
         w.set_ds2(config.drive_strength[2]);
@@ -1325,7 +1345,7 @@ fn configure_rosc(config: RoscConfig) -> u32 {
     });
 
     p.freqb().write(|w| {
-        w.set_passwd(pac::rosc::vals::Passwd::PASS);
+        w.set_passwd(pac::rosc::vals::Passwd::Pass);
         w.set_ds4(config.drive_strength[4]);
         w.set_ds5(config.drive_strength[5]);
         w.set_ds6(config.drive_strength[6]);
@@ -1333,12 +1353,14 @@ fn configure_rosc(config: RoscConfig) -> u32 {
     });
 
     p.div().write(|w| {
-        w.set_div(pac::rosc::vals::Div(config.div + pac::rosc::vals::Div::PASS.0));
+        w.set_div(pac::rosc::vals::Div::from_bits(
+            config.div + pac::rosc::vals::Div::Pass.to_bits(),
+        ));
     });
 
     p.ctrl().write(|w| {
-        w.set_enable(pac::rosc::vals::Enable::ENABLE);
-        w.set_freq_range(pac::rosc::vals::FreqRange(config.range as u16));
+        w.set_enable(pac::rosc::vals::Enable::Enable);
+        w.set_freq_range(pac::rosc::vals::FreqRange::from_bits(config.range as u16));
     });
 
     config.hz
@@ -1459,8 +1481,8 @@ fn start_xosc(crystal_hz: u32, delay_multiplier: u32) {
     let startup_delay = (((crystal_hz / 1000) * delay_multiplier) + 128) / 256;
     pac::XOSC.startup().write(|w| w.set_delay(startup_delay as u16));
     pac::XOSC.ctrl().write(|w| {
-        w.set_freq_range(pac::xosc::vals::CtrlFreqRange::_1_15MHZ);
-        w.set_enable(pac::xosc::vals::Enable::ENABLE);
+        w.set_freq_range(pac::xosc::vals::CtrlFreqRange::_115mhz);
+        w.set_enable(pac::xosc::vals::Enable::Enable);
     });
     while !pac::XOSC.status().read().stable() {}
 }
@@ -1488,7 +1510,7 @@ fn configure_pll(p: pac::pll::Pll, input_freq: u32, config: PllConfig) -> Result
     assert!(config.refdiv >= 1 && config.refdiv <= 63);
 
     // Reference frequency (REF_FREQ) must be between 5MHz and 800MHz
-    assert!(ref_freq >= 5_000_000 && ref_freq <= 800_000_000);
+    assert!((5_000_000..=800_000_000).contains(&ref_freq));
 
     // Calculate VCO frequency
     let vco_freq = ref_freq.saturating_mul(config.fbdiv as u32);
@@ -1511,7 +1533,6 @@ fn configure_pll(p: pac::pll::Pll, input_freq: u32, config: PllConfig) -> Result
         w.set_vcopd(true); // Power down the VCO
         w.set_postdivpd(true); // Power down the post divider
         w.set_dsmpd(true); // Disable fractional mode
-        *w
     });
 
     // Short delay after powering down
@@ -1529,7 +1550,6 @@ fn configure_pll(p: pac::pll::Pll, input_freq: u32, config: PllConfig) -> Result
         w.set_vcopd(false); // Power up the VCO
         w.set_postdivpd(true); // Keep post divider powered down during initial lock
         w.set_dsmpd(true); // Disable fractional mode (simpler configuration)
-        *w
     });
 
     // 5. Wait for PLL to lock with a timeout
@@ -1551,7 +1571,6 @@ fn configure_pll(p: pac::pll::Pll, input_freq: u32, config: PllConfig) -> Result
     // 7. Enable the post divider output
     p.pwr().modify(|w| {
         w.set_postdivpd(false); // Power up post divider
-        *w
     });
 
     // Final delay to ensure everything is stable
@@ -1583,41 +1602,31 @@ impl_gpinpin!(PIN_14, 1);
 impl_gpinpin!(PIN_20, 0);
 impl_gpinpin!(PIN_22, 1);
 
+/// GPCK function select. RP2350 moved GPIN/GPOUT from F8 to F9.
+#[cfg(feature = "rp2040")]
+const GPCLK_FUNCSEL: u8 = 0x08;
+/// GPCK function select. RP2350 moved GPIN/GPOUT from F8 to F9.
+#[cfg(feature = "_rp235x")]
+const GPCLK_FUNCSEL: u8 = 0x09;
+
 /// General purpose clock input driver.
 pub struct Gpin<'d, T: GpinPin> {
-    gpin: Peri<'d, AnyPin>,
+    _gpin: Flex<'d>,
     _phantom: PhantomData<T>,
 }
 
 impl<'d, T: GpinPin> Gpin<'d, T> {
     /// Create new gpin driver.
     pub fn new(gpin: Peri<'d, T>) -> Self {
-        #[cfg(feature = "rp2040")]
-        gpin.gpio().ctrl().write(|w| w.set_funcsel(0x08));
-
-        // On RP2350 GPIN changed from F8 toF9
+        let mut gpin = Flex::new_unconfigured(gpin);
+        gpin.set_function(GPCLK_FUNCSEL);
         #[cfg(feature = "_rp235x")]
-        gpin.gpio().ctrl().write(|w| w.set_funcsel(0x09));
-
-        #[cfg(feature = "_rp235x")]
-        gpin.pad_ctrl().write(|w| {
-            w.set_iso(false);
-        });
+        gpin.write_pad(|_| {});
 
         Gpin {
-            gpin: gpin.into(),
+            _gpin: gpin,
             _phantom: PhantomData,
         }
-    }
-}
-
-impl<'d, T: GpinPin> Drop for Gpin<'d, T> {
-    fn drop(&mut self) {
-        self.gpin.pad_ctrl().write(|_| {});
-        self.gpin
-            .gpio()
-            .ctrl()
-            .write(|w| w.set_funcsel(pac::io::vals::Gpio0ctrlFuncsel::NULL as _));
     }
 }
 
@@ -1649,62 +1658,67 @@ impl_gpoutpin!(PIN_25, 3);
 
 /// Gpout clock source.
 #[repr(u8)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum GpoutSrc {
     /// Sys PLL.
-    PllSys = ClkGpoutCtrlAuxsrc::CLKSRC_PLL_SYS as _,
+    PllSys = ClkGpoutCtrlAuxsrc::ClksrcPllSys as _,
     // See above re gpin handling being commented out
     // Gpin0 = ClkGpoutCtrlAuxsrc::CLKSRC_GPIN0 as _ ,
     // Gpin1 = ClkGpoutCtrlAuxsrc::CLKSRC_GPIN1 as _ ,
     /// USB PLL.
-    PllUsb = ClkGpoutCtrlAuxsrc::CLKSRC_PLL_USB as _,
+    PllUsb = ClkGpoutCtrlAuxsrc::ClksrcPllUsb as _,
     /// ROSC.
-    Rosc = ClkGpoutCtrlAuxsrc::ROSC_CLKSRC as _,
+    Rosc = ClkGpoutCtrlAuxsrc::RoscClksrc as _,
     /// XOSC.
-    Xosc = ClkGpoutCtrlAuxsrc::XOSC_CLKSRC as _,
+    Xosc = ClkGpoutCtrlAuxsrc::XoscClksrc as _,
     /// LPOSC.
     #[cfg(feature = "_rp235x")]
-    Lposc = ClkGpoutCtrlAuxsrc::LPOSC_CLKSRC as _,
+    Lposc = ClkGpoutCtrlAuxsrc::LposcClksrc as _,
     /// SYS.
-    Sys = ClkGpoutCtrlAuxsrc::CLK_SYS as _,
+    Sys = ClkGpoutCtrlAuxsrc::ClkSys as _,
     /// USB.
-    Usb = ClkGpoutCtrlAuxsrc::CLK_USB as _,
+    Usb = ClkGpoutCtrlAuxsrc::ClkUsb as _,
     /// ADC.
-    Adc = ClkGpoutCtrlAuxsrc::CLK_ADC as _,
+    Adc = ClkGpoutCtrlAuxsrc::ClkAdc as _,
     /// RTC.
     #[cfg(feature = "rp2040")]
-    Rtc = ClkGpoutCtrlAuxsrc::CLK_RTC as _,
+    Rtc = ClkGpoutCtrlAuxsrc::ClkRtc as _,
     /// REF.
-    Ref = ClkGpoutCtrlAuxsrc::CLK_REF as _,
+    Ref = ClkGpoutCtrlAuxsrc::ClkRef as _,
 }
 
 /// General purpose clock output driver.
 pub struct Gpout<'d, T: GpoutPin> {
-    gpout: Peri<'d, T>,
+    _pin: Flex<'d>,
+    number: u8,
+    _phantom: PhantomData<T>,
 }
 
 impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Create new general purpose clock output.
     pub fn new(gpout: Peri<'d, T>) -> Self {
-        #[cfg(feature = "rp2040")]
-        gpout.gpio().ctrl().write(|w| w.set_funcsel(0x08));
-
-        // On RP2350 GPOUT changed from F8 toF9
+        let number = gpout.number() as u8;
+        let mut pin = Flex::new_unconfigured(gpout);
+        pin.set_function(GPCLK_FUNCSEL);
         #[cfg(feature = "_rp235x")]
-        gpout.gpio().ctrl().write(|w| w.set_funcsel(0x09));
+        pin.write_pad(|_| {});
 
-        #[cfg(feature = "_rp235x")]
-        gpout.pad_ctrl().write(|w| {
-            w.set_iso(false);
-        });
+        Self {
+            _pin: pin,
+            number,
+            _phantom: PhantomData,
+        }
+    }
 
-        Self { gpout }
+    fn number(&self) -> usize {
+        self.number as usize
     }
 
     /// Set clock divider.
     #[cfg(feature = "rp2040")]
     pub fn set_div(&self, int: u32, frac: u8) {
         let c = pac::CLOCKS;
-        c.clk_gpout_div(self.gpout.number()).write(|w| {
+        c.clk_gpout_div(self.number()).write(|w| {
             w.set_int(int);
             w.set_frac(frac);
         });
@@ -1714,7 +1728,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     #[cfg(feature = "_rp235x")]
     pub fn set_div(&self, int: u16, frac: u16) {
         let c = pac::CLOCKS;
-        c.clk_gpout_div(self.gpout.number()).write(|w| {
+        c.clk_gpout_div(self.number()).write(|w| {
             w.set_int(int);
             w.set_frac(frac);
         });
@@ -1723,7 +1737,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Set clock source.
     pub fn set_src(&self, src: GpoutSrc) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_auxsrc(ClkGpoutCtrlAuxsrc::from_bits(src as _));
         });
     }
@@ -1731,7 +1745,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Enable clock.
     pub fn enable(&self) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_enable(true);
         });
     }
@@ -1739,7 +1753,7 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Disable clock.
     pub fn disable(&self) {
         let c = pac::CLOCKS;
-        c.clk_gpout_ctrl(self.gpout.number()).modify(|w| {
+        c.clk_gpout_ctrl(self.number()).modify(|w| {
             w.set_enable(false);
         });
     }
@@ -1747,24 +1761,24 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
     /// Clock frequency.
     pub fn get_freq(&self) -> u32 {
         let c = pac::CLOCKS;
-        let src = c.clk_gpout_ctrl(self.gpout.number()).read().auxsrc();
+        let src = c.clk_gpout_ctrl(self.number()).read().auxsrc();
 
         let base = match src {
-            ClkGpoutCtrlAuxsrc::CLKSRC_PLL_SYS => pll_sys_freq(),
+            ClkGpoutCtrlAuxsrc::ClksrcPllSys => pll_sys_freq(),
             // See above re gpin handling being commented out
             // ClkGpoutCtrlAuxsrc::CLKSRC_GPIN0 => gpin0_freq(),
             // ClkGpoutCtrlAuxsrc::CLKSRC_GPIN1 => gpin1_freq(),
-            ClkGpoutCtrlAuxsrc::CLKSRC_PLL_USB => pll_usb_freq(),
-            ClkGpoutCtrlAuxsrc::ROSC_CLKSRC => rosc_freq(),
-            ClkGpoutCtrlAuxsrc::XOSC_CLKSRC => xosc_freq(),
-            ClkGpoutCtrlAuxsrc::CLK_SYS => clk_sys_freq(),
-            ClkGpoutCtrlAuxsrc::CLK_USB => clk_usb_freq(),
-            ClkGpoutCtrlAuxsrc::CLK_ADC => clk_adc_freq(),
-            ClkGpoutCtrlAuxsrc::CLK_REF => clk_ref_freq(),
+            ClkGpoutCtrlAuxsrc::ClksrcPllUsb => pll_usb_freq(),
+            ClkGpoutCtrlAuxsrc::RoscClksrc => rosc_freq(),
+            ClkGpoutCtrlAuxsrc::XoscClksrc => xosc_freq(),
+            ClkGpoutCtrlAuxsrc::ClkSys => clk_sys_freq(),
+            ClkGpoutCtrlAuxsrc::ClkUsb => clk_usb_freq(),
+            ClkGpoutCtrlAuxsrc::ClkAdc => clk_adc_freq(),
+            ClkGpoutCtrlAuxsrc::ClkRef => clk_ref_freq(),
             _ => unreachable!(),
         };
 
-        let div = c.clk_gpout_div(self.gpout.number()).read();
+        let div = c.clk_gpout_div(self.number()).read();
         let int = if div.int() == 0 { 0xFFFF } else { div.int() } as u64;
         let frac = div.frac() as u64;
 
@@ -1775,11 +1789,6 @@ impl<'d, T: GpoutPin> Gpout<'d, T> {
 impl<'d, T: GpoutPin> Drop for Gpout<'d, T> {
     fn drop(&mut self) {
         self.disable();
-        self.gpout.pad_ctrl().write(|_| {});
-        self.gpout
-            .gpio()
-            .ctrl()
-            .write(|w| w.set_funcsel(pac::io::vals::Gpio0ctrlFuncsel::NULL as _));
     }
 }
 
@@ -1804,12 +1813,16 @@ impl RoscRng {
 
     /// Get a random u32
     pub fn next_u32(&mut self) -> u32 {
-        rand_core_09::impls::next_u32_via_fill(self)
+        let mut bytes = [0; 4];
+        self.fill_bytes(&mut bytes);
+        u32::from_le_bytes(bytes)
     }
 
     /// Get a random u64
     pub fn next_u64(&mut self) -> u64 {
-        rand_core_09::impls::next_u64_via_fill(self)
+        let mut bytes = [0; 8];
+        self.fill_bytes(&mut bytes);
+        u64::from_le_bytes(bytes)
     }
 
     /// Fill a slice with random bytes
@@ -1818,48 +1831,30 @@ impl RoscRng {
     }
 }
 
-impl rand_core_06::RngCore for RoscRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u32()
+impl rand_core_10::TryRng for RoscRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.next_u32())
     }
 
-    fn next_u64(&mut self) -> u64 {
-        self.next_u64()
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_u64())
     }
 
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.fill_bytes(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core_06::Error> {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
         self.fill_bytes(dest);
         Ok(())
     }
 }
 
-impl rand_core_06::CryptoRng for RoscRng {}
-
-impl rand_core_09::RngCore for RoscRng {
-    fn next_u32(&mut self) -> u32 {
-        self.next_u32()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.next_u64()
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.fill_bytes(dest);
-    }
-}
-
-impl rand_core_09::CryptoRng for RoscRng {}
+impl rand_core_10::TryCryptoRng for RoscRng {}
 
 /// Enter the `DORMANT` sleep state. This will stop *all* internal clocks
 /// and can only be exited through resets, dormant-wake GPIO interrupts,
 /// and RTC interrupts. If RTC is clocked from an internal clock source
 /// it will be stopped and not function as a wakeup source.
-#[cfg(all(target_arch = "arm"))]
+#[cfg(target_arch = "arm")]
 pub fn dormant_sleep() {
     struct Set<T: Copy, F: Fn()>(Reg<T, RW>, T, F);
 
@@ -1874,11 +1869,11 @@ pub fn dormant_sleep() {
         reg: Reg<T, RW>,
         f: F,
     ) -> Set<T, impl Fn()> {
-        reg.modify(|w| {
-            let old = *w;
-            let after = f(w);
-            Set(reg, old, after)
-        })
+        let old = reg.read();
+        let mut val = old;
+        let after = f(&mut val);
+        reg.write_value(val);
+        Set(reg, old, after)
     }
 
     fn set<T: Copy, F: FnOnce(&mut T)>(reg: Reg<T, RW>, f: F) -> Set<T, impl Fn()> {
@@ -1901,11 +1896,11 @@ pub fn dormant_sleep() {
     // to the slowest frequency to minimize that impact.
     let _configure_rosc = (
         set(pac::ROSC.ctrl(), |w| {
-            w.set_enable(pac::rosc::vals::Enable::ENABLE);
-            w.set_freq_range(pac::rosc::vals::FreqRange::LOW);
+            w.set_enable(pac::rosc::vals::Enable::Enable);
+            w.set_freq_range(pac::rosc::vals::FreqRange::Low);
         }),
         // div=32
-        set(pac::ROSC.div(), |w| w.set_div(pac::rosc::vals::Div(0xaa0))),
+        set(pac::ROSC.div(), |w| w.set_div(pac::rosc::vals::Div::from_bits(0xaa0))),
     );
     while !pac::ROSC.status().read().stable() {}
     // switch over to rosc as the system clock source. this will change clock sources for
@@ -1913,10 +1908,10 @@ pub fn dormant_sleep() {
     // speed up by enough to worry about (unless it's clocked from gpin, which we don't
     // support anyway).
     let _switch_clk_ref = set(pac::CLOCKS.clk_ref_ctrl(), |w| {
-        w.set_src(pac::clocks::vals::ClkRefCtrlSrc::ROSC_CLKSRC_PH);
+        w.set_src(pac::clocks::vals::ClkRefCtrlSrc::RoscClksrcPh);
     });
     let _switch_clk_sys = set(pac::CLOCKS.clk_sys_ctrl(), |w| {
-        w.set_src(pac::clocks::vals::ClkSysCtrlSrc::CLK_REF);
+        w.set_src(pac::clocks::vals::ClkSysCtrlSrc::ClkRef);
     });
     // oscillator dormancy does not power down plls, we have to do that ourselves. we'll
     // restore them to their prior glory when woken though since the system may be clocked
@@ -1936,9 +1931,9 @@ pub fn dormant_sleep() {
     // dormancy only stops the oscillator we're telling to go dormant, the other remains
     // running. nothing can use xosc at this point any more. not doing this costs an 200µA.
     let _stop_xosc = set_with_post_restore(pac::XOSC.ctrl(), |w| {
-        let wake = w.enable() == pac::xosc::vals::Enable::ENABLE;
+        let wake = w.enable() == pac::xosc::vals::Enable::Enable;
         if wake {
-            w.set_enable(pac::xosc::vals::Enable::DISABLE);
+            w.set_enable(pac::xosc::vals::Enable::Disable);
         }
         move || while wake && !pac::XOSC.status().read().stable() {}
     });

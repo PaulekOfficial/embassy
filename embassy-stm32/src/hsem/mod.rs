@@ -2,21 +2,23 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use core::task::Poll;
 
-#[cfg(all(any(stm32wb, stm32wl5x), feature = "low-power"))]
 use critical_section::CriticalSection;
 use embassy_hal_internal::PeripheralType;
 use embassy_sync::waitqueue::AtomicWaker;
+use interrupt::typelevel::Interrupt;
 
-// TODO: This code works for all HSEM implemenations except for the STM32WBA52/4/5xx MCUs.
-// Those MCUs have a different HSEM implementation (Secure semaphore lock support,
-// Privileged / unprivileged semaphore lock support, Semaphore lock protection via semaphore attribute),
-// which is not yet supported by this code.
+// NOTE: STM32WBA5/6 expose additional secure/privileged HSEM features.
+// The nonsecure lock/listen flow used here is compatible with the common
+// semaphore interface and remains usable across WBA52/54/55/65 families.
 use crate::Peri;
+use crate::atomic::{ActiveInterrupt, AtomicClear, InterruptRegister};
 use crate::cpu::CoreId;
-use crate::rcc::{self, RccPeripheral};
+use crate::pac::common::{RW, Reg};
+use crate::peripherals::HSEM;
+use crate::rcc::RccPeripheral;
 use crate::{interrupt, pac};
 
 /// HSEM error.
@@ -26,7 +28,20 @@ pub enum HsemError {
     LockFailed,
 }
 
-#[cfg(all(not(all(stm32wb, feature = "low-power")), not(all(stm32wl5x, feature = "low-power"))))]
+#[cfg(stm32wba)]
+const CHANNELS: usize = 16;
+#[cfg(not(stm32wba))]
+const CHANNELS: usize = 6;
+
+#[cfg(all(stm32wba, not(feature = "low-power")))]
+const PUB_CHANNELS: usize = 16;
+#[cfg(all(stm32wba, feature = "low-power"))]
+const PUB_CHANNELS: usize = 16;
+#[cfg(all(
+    not(stm32wba),
+    not(all(stm32wb, feature = "low-power")),
+    not(all(stm32wl5x, feature = "low-power"))
+))]
 const PUB_CHANNELS: usize = 6;
 
 #[cfg(all(stm32wl5x, feature = "low-power"))]
@@ -37,27 +52,41 @@ const PUB_CHANNELS: usize = 4;
 
 /// TX interrupt handler.
 pub struct HardwareSemaphoreInterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for HardwareSemaphoreInterruptHandler<T> {
     unsafe fn on_interrupt() {
-        let core_id = CoreId::current();
-        let isr = T::regs().isr(core_id.to_index()).read();
+        let core = CoreId::current();
+        // Get pending notification flags for the current core.
+        let mut pending = T::regs().misr(core.to_index().into()).read().0;
 
-        for number in 0..5 {
-            if isr.isf(number as usize) {
-                T::regs()
-                    .icr(core_id.to_index())
-                    .write(|w| w.set_isc(number as usize, true));
+        // Consume the flags with HSEM_CnICR. The interrupt line follows the
+        // latched masked status, which only this clear releases: masking
+        // HSEM_CnIER does not deassert the line, so without this the handler
+        // would re-enter forever and starve the tasks that are supposed to
+        // consume the notification.
+        T::regs().icr(core.to_index().into()).write(|w| w.0 = pending);
 
-                T::state().waker_for(number).wake();
+        while pending != 0 {
+            // Index of lowest set bit
+            let n = pending.trailing_zeros() as u8;
+
+            // Clear lowest set bit.
+            // Safe when pending != 0 enforced by while predicate
+            pending &= pending - 1;
+
+            if (n as usize) < CHANNELS {
+                // Latch the notification before waking: the wake is lost if the
+                // listener has not registered its waker yet.
+                T::state().flag_for(n).store(true, Ordering::Relaxed);
+                T::state().waker_for(n).wake();
             }
         }
     }
 }
 
-/// Hardware semaphore mutex
+/// Hardware semaphore mutex. The semaphore is unlocked when the guard is dropped
 pub struct HardwareSemaphoreMutex<'a, T: Instance> {
     index: u8,
     process_id: u8,
@@ -65,19 +94,8 @@ pub struct HardwareSemaphoreMutex<'a, T: Instance> {
 }
 
 impl<'a, T: Instance> Drop for HardwareSemaphoreMutex<'a, T> {
+    /// Unlock the semaphore when this guard is dropped
     fn drop(&mut self) {
-        let core_id = CoreId::current();
-
-        T::regs()
-            .icr(core_id.to_index())
-            .write(|w| w.set_isc(self.index as usize, true));
-
-        critical_section::with(|_| {
-            T::regs()
-                .ier(core_id.to_index())
-                .modify(|w| w.set_ise(self.index as usize, false));
-        });
-
         HardwareSemaphoreChannel::<'a, T> {
             index: self.index,
             _lifetime: PhantomData,
@@ -86,6 +104,7 @@ impl<'a, T: Instance> Drop for HardwareSemaphoreMutex<'a, T> {
     }
 }
 
+#[derive(Copy, Clone)]
 /// Hardware semaphore channel
 pub struct HardwareSemaphoreChannel<'a, T: Instance> {
     index: u8,
@@ -94,7 +113,7 @@ pub struct HardwareSemaphoreChannel<'a, T: Instance> {
 
 impl<'a, T: Instance> HardwareSemaphoreChannel<'a, T> {
     pub(crate) const fn new(number: u8) -> Self {
-        core::assert!(number > 0 && number <= 6);
+        core::assert!(number > 0 && number <= CHANNELS as u8);
 
         Self {
             index: number - 1,
@@ -102,35 +121,60 @@ impl<'a, T: Instance> HardwareSemaphoreChannel<'a, T> {
         }
     }
 
-    /// Locks the semaphore.
-    /// The 2-step lock procedure consists in a write to lock the semaphore, followed by a read to
-    /// check if the lock has been successful, carried out from the HSEM_Rx register.
-    pub async fn lock(&mut self, process_id: u8) -> HardwareSemaphoreMutex<'a, T> {
-        let _scoped_wake_guard = T::RCC_INFO.wake_guard();
-        let core_id = CoreId::current();
+    /// Asynchronously lock a hardware semaphore with 1-step lock procedure and interrupts
+    /// This lock does not use process ID, and should only be used to synchronize between cores.
+    /// Locking a 1 step lock from the same AHB bus master ID will read the semaphore as locked
+    pub async fn fast_lock(&mut self) -> HardwareSemaphoreMutex<'a, T> {
+        if let Some(lock) = self.try_fast_lock() {
+            return lock;
+        }
 
+        let _scoped_wake_guard = crate::rcc::WakeGuard::new(T::RCC_INFO.active_mode());
+        let core = CoreId::current();
+
+        let _irq = self.clear_and_enable_interupt(core);
         poll_fn(|cx| {
             T::state().waker_for(self.index).register(cx.waker());
 
             compiler_fence(Ordering::SeqCst);
-
-            critical_section::with(|_| {
-                T::regs()
-                    .ier(core_id.to_index())
-                    .modify(|w| w.set_ise(self.index as usize, true));
-            });
-
-            match self.try_lock(process_id) {
-                Some(mutex) => Poll::Ready(mutex),
+            match self.try_fast_lock() {
+                Some(lock) => Poll::Ready(lock),
                 None => Poll::Pending,
             }
         })
         .await
     }
 
-    /// Locks the semaphore in blocking mode
-    /// The 2-step lock procedure consists in a write to lock the semaphore, followed by a read to
-    /// check if the lock has been successful, carried out from the HSEM_Rx register.
+    /// Asynchronously lock a hardware semaphore with 2-step lock procedure and interrupts outlined in RM0399 11.3.7.
+    ///
+    /// - Try to lock the semaphore and return if it is obtained
+    /// - If the lock fails:
+    ///   - Clear pending interrupt status and retry the lock
+    ///   - If the lock is obtained, return
+    ///   - If the lock fails, register the waker and enable interrupt in IER
+    ///
+    pub async fn lock(&mut self, process_id: u8) -> HardwareSemaphoreMutex<'a, T> {
+        if let Some(lock) = self.try_lock(process_id) {
+            return lock;
+        }
+
+        let _scoped_wake_guard = crate::rcc::WakeGuard::new(T::RCC_INFO.active_mode());
+        let core = CoreId::current();
+
+        let _irq = self.clear_and_enable_interupt(core);
+        poll_fn(|cx| {
+            T::state().waker_for(self.index).register(cx.waker());
+
+            compiler_fence(Ordering::SeqCst);
+            match self.try_lock(process_id) {
+                Some(lock) => Poll::Ready(lock),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// Locks the semaphore in a blocking wait loop
     pub fn blocking_lock(&mut self, process_id: u8) -> HardwareSemaphoreMutex<'a, T> {
         loop {
             if let Some(lock) = self.try_lock(process_id) {
@@ -139,7 +183,149 @@ impl<'a, T: Instance> HardwareSemaphoreChannel<'a, T> {
         }
     }
 
-    /// Try to lock the semaphor
+    /// Lock and unlock the semaphore to notify a listening core
+    pub fn blocking_notify(&mut self) {
+        while self.one_step_lock().is_err() {}
+        cortex_m::asm::dsb();
+        self.unlock(0);
+    }
+
+    /// Blocking wait for a notification on this semaphore channel.
+    ///
+    /// A notification sent by [`Self::blocking_notify`] or [`Self::unlock`] on the
+    /// other core is not lost if it was sent before this call: if one is already
+    /// pending it is consumed and this returns immediately. Otherwise this waits
+    /// for the next notification and consumes it.
+    pub fn blocking_listen(&mut self) {
+        let core = CoreId::current();
+
+        // Wait for a notification to be pending. It is only consumed once it has
+        // been observed: consuming it before waiting would drop a notification
+        // that was already pending (e.g. when this core starts after the other
+        // core has already notified).
+        while !self.take_notification(core) {}
+
+        cortex_m::asm::dmb();
+    }
+
+    /// Asynchronous wait for a notification on this semaphore channel.
+    ///
+    /// A notification sent by [`Self::blocking_notify`] or [`Self::unlock`] on the
+    /// other core is not lost if it was sent before this call: if one is already
+    /// pending it is consumed and this returns immediately. Otherwise this waits
+    /// for the next notification and consumes it.
+    pub async fn listen(&mut self) {
+        let _scoped_wake_guard = crate::rcc::WakeGuard::new(T::RCC_INFO.active_mode());
+        let core = CoreId::current();
+
+        // Enable the notification interrupt without clearing a pending
+        // notification first: the notification is consumed below when it is
+        // observed, so one that was already sent is not lost.
+        let _irq = self.enable_interupt(core);
+
+        poll_fn(|cx| {
+            T::state().waker_for(self.index).register(cx.waker());
+
+            compiler_fence(Ordering::SeqCst);
+
+            if self.take_notification(core) {
+                cortex_m::asm::dmb();
+
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// Consume one pending notification on this semaphore channel, if any.
+    ///
+    /// A notification is either latched by [`HardwareSemaphoreInterruptHandler`]
+    /// (the interrupt handler consumes the hardware flag so that its line
+    /// deasserts) or still pending in the hardware flag when no interrupt handler
+    /// has run.
+    fn take_notification(&self, core: CoreId) -> bool {
+        if T::state().flag_for(self.index).clear() {
+            return true;
+        }
+
+        if T::regs().isr(core.to_index().into()).read().isf(self.index.into()) {
+            T::regs()
+                .icr(core.to_index().into())
+                .write(|w| w.set_isc(self.index.into(), true));
+
+            return true;
+        }
+
+        false
+    }
+
+    /// Returns whether a notification is pending on this semaphore channel.
+    ///
+    /// Unlike [`Self::blocking_listen`] and [`Self::listen`], this does not consume
+    /// the notification: it stays pending until [`Self::clear_notification`] is
+    /// called. This makes it usable as a persistent "the other core has notified"
+    /// level, which survives restarting this core.
+    pub fn is_notified(&self) -> bool {
+        let core = CoreId::current();
+
+        T::state().flag_for(self.index).load(Ordering::Relaxed)
+            || T::regs().isr(core.to_index().into()).read().isf(self.index.into())
+    }
+
+    /// Clear a pending notification on this semaphore channel.
+    ///
+    /// A notification is broadcast: unlocking the channel latches the interrupt
+    /// flag in the status register of every core. This clears the flag for all
+    /// cores, discarding a pending notification even if the other core has not
+    /// observed it yet.
+    pub fn clear_notification(&mut self) {
+        T::state().flag_for(self.index).store(false, Ordering::Relaxed);
+
+        for bank in [0, 1] {
+            T::regs().icr(bank).write(|w| w.set_isc(self.index.into(), true));
+        }
+    }
+
+    /// Clear interrupts for this semaphore and return an active interrupt
+    #[inline]
+    fn clear_and_enable_interupt(
+        &self,
+        core: CoreId,
+    ) -> ActiveInterrupt<Reg<pac::hsem::regs::Ier, RW>, pac::hsem::regs::Ier> {
+        T::regs()
+            .icr(core.to_index().into())
+            .write(|w| w.set_isc(self.index.into(), true));
+
+        self.enable_interupt(core)
+    }
+
+    /// Enable interrupts for this semaphore and return an active interrupt,
+    /// without clearing a pending notification
+    #[inline]
+    fn enable_interupt(&self, core: CoreId) -> ActiveInterrupt<Reg<pac::hsem::regs::Ier, RW>, pac::hsem::regs::Ier> {
+        T::regs()
+            .ier(core.to_index().into())
+            .enable_interrupts(|w| w.set_ise(self.index.into(), true))
+    }
+
+    #[cfg(all(stm32wb, feature = "low-power"))]
+    /// Try to fast lock a semaphore, and leave the irq enabled if it fails
+    pub(crate) fn try_fast_lock_with_interrupt(&mut self) -> Option<HardwareSemaphoreMutex<'a, T>> {
+        let core = CoreId::current();
+        let _irq = self.clear_and_enable_interupt(core);
+
+        let res = self.try_fast_lock();
+
+        if res.is_none() {
+            core::mem::forget(_irq);
+        }
+
+        res
+    }
+
+    /// Try to lock the semaphore
     /// The 2-step lock procedure consists in a write to lock the semaphore, followed by a read to
     /// check if the lock has been successful, carried out from the HSEM_Rx register.
     pub fn try_lock(&mut self, process_id: u8) -> Option<HardwareSemaphoreMutex<'a, T>> {
@@ -147,6 +333,20 @@ impl<'a, T: Instance> HardwareSemaphoreChannel<'a, T> {
             Some(HardwareSemaphoreMutex {
                 index: self.index,
                 process_id: process_id,
+                _lifetime: PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Try to a lock a single step semaphore.
+    /// This should only be used from different cores, as fast locks do not use process IDs
+    pub fn try_fast_lock(&mut self) -> Option<HardwareSemaphoreMutex<'a, T>> {
+        if self.one_step_lock().is_ok() {
+            Some(HardwareSemaphoreMutex {
+                index: self.index,
+                process_id: 0,
                 _lifetime: PhantomData,
             })
         } else {
@@ -177,10 +377,13 @@ impl<'a, T: Instance> HardwareSemaphoreChannel<'a, T> {
     /// Locks the semaphore.
     /// The 1-step procedure consists in a read to lock and check the semaphore in a single step,
     /// carried out from the HSEM_RLRx register.
+    ///
+    /// This is only safe to use when acquiring from different cores/AHB masters,
+    /// as a 1-step is only exclusive per core, AHB bus master ID
     pub fn one_step_lock(&mut self) -> Result<(), HsemError> {
         let reg = T::regs().rlr(self.index as usize).read();
         match (reg.lock(), reg.coreid() == CoreId::current() as u8, reg.procid()) {
-            (false, true, 0) => Ok(()),
+            (true, true, 0) => Ok(()),
             _ => Err(HsemError::LockFailed),
         }
     }
@@ -213,7 +416,7 @@ impl<T: Instance> HardwareSemaphore<T> {
         _peripheral: Peri<'d, T>,
         _irq: impl interrupt::typelevel::Binding<T::Interrupt, HardwareSemaphoreInterruptHandler<T>> + 'd,
     ) -> Self {
-        rcc::enable_and_reset_without_stop::<T>();
+        critical_section::with(|cs| init_hsem(cs, false));
 
         HardwareSemaphore { _type: PhantomData }
     }
@@ -232,6 +435,28 @@ impl<T: Instance> HardwareSemaphore<T> {
     ///
     /// If using low-power mode, channels 3 and 4 will not be returned
     pub const fn split<'a>(self) -> [HardwareSemaphoreChannel<'a, T>; PUB_CHANNELS] {
+        #[cfg(stm32wba)]
+        {
+            [
+                HardwareSemaphoreChannel::new(1),
+                HardwareSemaphoreChannel::new(2),
+                HardwareSemaphoreChannel::new(3),
+                HardwareSemaphoreChannel::new(4),
+                HardwareSemaphoreChannel::new(5),
+                HardwareSemaphoreChannel::new(6),
+                HardwareSemaphoreChannel::new(7),
+                HardwareSemaphoreChannel::new(8),
+                HardwareSemaphoreChannel::new(9),
+                HardwareSemaphoreChannel::new(10),
+                HardwareSemaphoreChannel::new(11),
+                HardwareSemaphoreChannel::new(12),
+                HardwareSemaphoreChannel::new(13),
+                HardwareSemaphoreChannel::new(14),
+                HardwareSemaphoreChannel::new(15),
+                HardwareSemaphoreChannel::new(16),
+            ]
+        }
+        #[cfg(not(stm32wba))]
         [
             HardwareSemaphoreChannel::new(1),
             HardwareSemaphoreChannel::new(2),
@@ -266,35 +491,45 @@ impl<T: Instance> HardwareSemaphore<T> {
     }
 }
 
-#[cfg(all(any(stm32wb, stm32wl5x), feature = "low-power"))]
-pub(crate) fn init_hsem(cs: CriticalSection) {
-    rcc::enable_and_reset_with_cs::<crate::peripherals::HSEM>(cs);
-}
+pub(crate) fn init_hsem(cs: CriticalSection, no_refcount: bool) {
+    // Do not attempt to reset the HSEM, as a race condition and deadlock can occur between cores
+    // It is assumed the HSEM is already initialized during `init_primary()`
+    if no_refcount {
+        crate::rcc::enable_with_cs_no_refcount::<HSEM>(cs);
+    } else {
+        crate::rcc::enable_with_cs::<HSEM>(cs);
+    }
 
-#[cfg(any(all(stm32wb, feature = "low-power"), stm32wl5x))]
-pub(crate) const fn get_hsem<'a>(index: usize) -> HardwareSemaphoreChannel<'a, crate::peripherals::HSEM> {
-    match index {
-        #[cfg(any(stm32wb, stm32wl5x))]
-        3 => HardwareSemaphoreChannel::new(3),
-        #[cfg(stm32wb)]
-        4 => HardwareSemaphoreChannel::new(4),
-        _ => core::unreachable!(),
+    <HSEM as Instance>::Interrupt::unpend();
+    unsafe {
+        <HSEM as Instance>::Interrupt::enable();
     }
 }
 
+#[cfg(any(all(stm32wb, feature = "low-power"), feature = "_dual-core"))]
+pub(crate) const fn get_hsem<'a>(index: usize) -> HardwareSemaphoreChannel<'a, crate::peripherals::HSEM> {
+    HardwareSemaphoreChannel::new(index as u8)
+}
+
 struct State {
-    wakers: [AtomicWaker; 6],
+    wakers: [AtomicWaker; CHANNELS],
+    flags: [AtomicBool; CHANNELS],
 }
 
 impl State {
     const fn new() -> Self {
         Self {
-            wakers: [const { AtomicWaker::new() }; 6],
+            wakers: [const { AtomicWaker::new() }; CHANNELS],
+            flags: [const { AtomicBool::new(false) }; CHANNELS],
         }
     }
 
     const fn waker_for(&self, index: u8) -> &AtomicWaker {
         &self.wakers[index as usize]
+    }
+
+    const fn flag_for(&self, index: u8) -> &AtomicBool {
+        &self.flags[index as usize]
     }
 }
 
@@ -322,7 +557,7 @@ impl SealedInstance for crate::peripherals::HSEM {
 }
 
 foreach_interrupt!(
-    ($inst:ident, hsem, $block:ident, $signal_name:ident, $irq:ident) => {
+    ($inst:ident, hsem, $block:ident, GLOBAL, $irq:ident) => {
         impl Instance for crate::peripherals::$inst {
             type Interrupt = crate::interrupt::typelevel::$irq;
         }

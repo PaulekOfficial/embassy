@@ -1,5 +1,6 @@
 use core::marker::PhantomData;
 
+use embassy_futures::yield_now;
 use embedded_hal_async::spi::SpiDevice;
 
 use crate::chip::Chip;
@@ -87,8 +88,7 @@ impl<C: Chip, SPI: SpiDevice> WiznetDevice<C, SPI> {
         let mut version = [0];
         this.bus_read(C::COMMON_VERSION, &mut version).await?;
         if version[0] != C::CHIP_VERSION {
-            #[cfg(feature = "defmt")]
-            defmt::error!("invalid chip version: {} (expected {})", version[0], C::CHIP_VERSION);
+            error!("invalid chip version: {} (expected {})", version[0], C::CHIP_VERSION);
             return Err(InitError::InvalidChipVersion {
                 actual: version[0],
                 expected: C::CHIP_VERSION,
@@ -203,29 +203,53 @@ impl<C: Chip, SPI: SpiDevice> WiznetDevice<C, SPI> {
 
         self.reset_interrupt(Interrupt::Receive).await?;
 
-        let mut read_ptr = self.get_rx_read_ptr().await?;
+        let start_ptr = self.get_rx_read_ptr().await?;
+        let mut read_ptr = start_ptr;
 
         // First two bytes gives the size of the received ethernet frame
         let expected_frame_size: usize = {
             let mut frame_bytes = [0u8; 2];
             self.read_bytes(&mut read_ptr, &mut frame_bytes).await?;
-            u16::from_be_bytes(frame_bytes) as usize - 2
+            let raw = u16::from_be_bytes(frame_bytes) as usize;
+            if raw < 2 || raw > rx_size {
+                // Corrupted header. Skipping by its size would misalign the following frames, or move the
+                // read pointer past the received data, so discard everything received so far instead.
+                warn!(
+                    "wiznet rx: bogus frame size {} ({} bytes received), discarding",
+                    raw, rx_size
+                );
+                self.set_rx_read_ptr(start_ptr.wrapping_add(rx_size as u16)).await?;
+                self.command(Command::Receive).await?;
+                return Ok(0);
+            }
+            raw - 2
         };
 
+        // Cap to frame buffer length to prevent out-of-bounds access when
+        // a corrupted header reports a size larger than the buffer.
+        let read_len = expected_frame_size.min(frame.len());
+
         // Read the ethernet frame
-        self.read_bytes(&mut read_ptr, &mut frame[..expected_frame_size])
-            .await?;
+        self.read_bytes(&mut read_ptr, &mut frame[..read_len]).await?;
+
+        // If the frame was larger than our buffer, skip the remaining bytes
+        if expected_frame_size > read_len {
+            read_ptr = read_ptr.wrapping_add((expected_frame_size - read_len) as u16);
+        }
 
         // Register RX as completed
         self.set_rx_read_ptr(read_ptr).await?;
         self.command(Command::Receive).await?;
 
-        Ok(expected_frame_size)
+        Ok(read_len)
     }
 
     /// Write an ethernet frame to the device. Returns number of bytes written
     pub async fn write_frame(&mut self, frame: &[u8]) -> Result<usize, SPI::Error> {
-        while self.get_tx_free_size().await? < frame.len() as u16 {}
+        while self.get_tx_free_size().await? < frame.len() as u16 {
+            // The free size read can complete without suspending, so yield to let other tasks run.
+            yield_now().await;
+        }
         let write_ptr = self.get_tx_write_ptr().await?;
 
         if C::AUTO_WRAP {

@@ -4,19 +4,17 @@
 //! consumer (receiver), i.e. it is an  "SPSC channel".
 //!
 //! This queue takes a Mutex type so that various
-//! targets can be attained. For example, a ThreadModeMutex can be used
-//! for single-core Cortex-M targets where messages are only passed
-//! between tasks running in thread mode. Similarly, a CriticalSectionMutex
-//! can also be used for single-core targets where messages are to be
+//! targets can be attained. For example, a CriticalSectionMutex
+//! can be used for single-core targets where messages are to be
 //! passed from exception mode e.g. out of an interrupt handler.
 //!
 //! This module provides a bounded channel that has a limit on the number of
-//! messages that it can store, and if this limit is reached, trying to send
-//! another message will result in an error being returned.
+//! messages that it can store. If this limit is reached, trying to send
+//! another message either waits or returns an error depending on the function.
 
-use core::cell::RefCell;
-use core::future::{Future, poll_fn};
+use core::future::poll_fn;
 use core::marker::PhantomData;
+use core::ops::{Deref, DerefMut};
 use core::task::{Context, Poll};
 
 use crate::blocking_mutex::Mutex;
@@ -37,8 +35,8 @@ use crate::waitqueue::WakerRegistration;
 #[derive(Debug)]
 pub struct Channel<'a, M: RawMutex, T> {
     buf: BufferPtr<T>,
-    phantom: PhantomData<&'a mut T>,
-    state: Mutex<M, RefCell<State>>,
+    phantom: PhantomData<&'a ()>,
+    state: Mutex<M, State>,
 }
 
 impl<'a, M: RawMutex, T> Channel<'a, M, T> {
@@ -46,21 +44,21 @@ impl<'a, M: RawMutex, T> Channel<'a, M, T> {
     ///
     /// The provided buffer will be used and reused by the channel's logic, and thus dictates the
     /// channel's capacity.
-    pub fn new(buf: &'a mut [T]) -> Self {
+    pub const fn new(buf: &'a mut [T]) -> Self {
         let len = buf.len();
-        assert!(len != 0);
+        core::assert!(len != 0);
 
         Self {
             buf: BufferPtr(buf.as_mut_ptr()),
             phantom: PhantomData,
-            state: Mutex::new(RefCell::new(State {
+            state: Mutex::new(State {
                 capacity: len,
                 front: 0,
                 back: 0,
                 full: false,
                 send_waker: WakerRegistration::new(),
                 receive_waker: WakerRegistration::new(),
-            })),
+            }),
         }
     }
 
@@ -75,23 +73,23 @@ impl<'a, M: RawMutex, T> Channel<'a, M, T> {
     /// Clears all elements in the channel.
     pub fn clear(&mut self) {
         self.state.lock(|s| {
-            s.borrow_mut().clear();
+            s.clear();
         });
     }
 
     /// Returns the number of elements currently in the channel.
     pub fn len(&self) -> usize {
-        self.state.lock(|s| s.borrow().len())
+        self.state.lock(|s| s.len())
     }
 
     /// Returns whether the channel is empty.
     pub fn is_empty(&self) -> bool {
-        self.state.lock(|s| s.borrow().is_empty())
+        self.state.lock(|s| s.is_empty())
     }
 
     /// Returns whether the channel is full.
     pub fn is_full(&self) -> bool {
-        self.state.lock(|s| s.borrow().is_full())
+        self.state.lock(|s| s.is_full())
     }
 }
 
@@ -105,8 +103,10 @@ impl<T> BufferPtr<T> {
     }
 }
 
-unsafe impl<T> Send for BufferPtr<T> {}
-unsafe impl<T> Sync for BufferPtr<T> {}
+// The channel moves exclusive access to the slots between the sender and the receiver, which can
+// be on different threads. It never shares a `&T`.
+unsafe impl<T: Send> Send for BufferPtr<T> {}
+unsafe impl<T: Send> Sync for BufferPtr<T> {}
 
 /// Send-only access to a [`Channel`].
 #[derive(Debug)]
@@ -121,74 +121,90 @@ impl<'a, M: RawMutex, T> Sender<'a, M, T> {
     }
 
     /// Attempts to send a value over the channel.
-    pub fn try_send(&mut self) -> Option<&mut T> {
-        self.channel.state.lock(|s| {
-            let s = &mut *s.borrow_mut();
-            match s.push_index() {
-                Some(i) => Some(unsafe { &mut *self.channel.buf.add(i) }),
-                None => None,
-            }
+    pub fn try_send(&mut self) -> Option<SendSlot<'_, M, T>> {
+        self.channel.state.lock(|s| match s.push_index() {
+            Some(i) => Some(SendSlot {
+                value: unsafe { &mut *self.channel.buf.add(i) },
+                state: &self.channel.state,
+            }),
+            None => None,
         })
     }
 
     /// Attempts to send a value over the channel.
-    pub fn poll_send(&mut self, cx: &mut Context) -> Poll<&mut T> {
-        self.channel.state.lock(|s| {
-            let s = &mut *s.borrow_mut();
-            match s.push_index() {
-                Some(i) => Poll::Ready(unsafe { &mut *self.channel.buf.add(i) }),
-                None => {
-                    s.receive_waker.register(cx.waker());
-                    Poll::Pending
-                }
+    pub fn poll_send(&mut self, cx: &mut Context) -> Poll<SendSlot<'_, M, T>> {
+        self.channel.state.lock(move |s| match s.push_index() {
+            Some(i) => Poll::Ready(SendSlot {
+                value: unsafe { &mut *self.channel.buf.add(i) },
+                state: &self.channel.state,
+            }),
+            None => {
+                s.receive_waker.register(cx.waker());
+                Poll::Pending
             }
         })
     }
 
     /// Asynchronously send a value over the channel.
-    pub fn send(&mut self) -> impl Future<Output = &mut T> {
+    pub fn send(&mut self) -> impl Future<Output = SendSlot<'_, M, T>> {
         poll_fn(|cx| {
-            self.channel.state.lock(|s| {
-                let s = &mut *s.borrow_mut();
-                match s.push_index() {
-                    Some(i) => {
-                        let r = unsafe { &mut *self.channel.buf.add(i) };
-                        Poll::Ready(r)
-                    }
-                    None => {
-                        s.receive_waker.register(cx.waker());
-                        Poll::Pending
-                    }
+            self.channel.state.lock(|s| match s.push_index() {
+                Some(i) => Poll::Ready(SendSlot {
+                    value: unsafe { &mut *self.channel.buf.add(i) },
+                    state: &self.channel.state,
+                }),
+                None => {
+                    s.receive_waker.register(cx.waker());
+                    Poll::Pending
                 }
             })
         })
     }
 
-    /// Notify the channel that the sending of the value has been finalized.
-    pub fn send_done(&mut self) {
-        self.channel.state.lock(|s| s.borrow_mut().push_done())
-    }
-
-    /// Clears all elements in the channel.
-    pub fn clear(&mut self) {
-        self.channel.state.lock(|s| {
-            s.borrow_mut().clear();
-        });
-    }
-
     /// Returns the number of elements currently in the channel.
     pub fn len(&self) -> usize {
-        self.channel.state.lock(|s| s.borrow().len())
+        self.channel.state.lock(|s| s.len())
     }
 
     /// Returns whether the channel is empty.
     pub fn is_empty(&self) -> bool {
-        self.channel.state.lock(|s| s.borrow().is_empty())
+        self.channel.state.lock(|s| s.is_empty())
     }
 
     /// Returns whether the channel is full.
     pub fn is_full(&self) -> bool {
-        self.channel.state.lock(|s| s.borrow().is_full())
+        self.channel.state.lock(|s| s.is_full())
+    }
+}
+
+/// A slot for sending in the channel
+///
+/// The slot is only marked as sent when [`SendSlot::send_done`] is called.
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct SendSlot<'a, M: RawMutex, T> {
+    state: &'a Mutex<M, State>,
+    value: &'a mut T,
+}
+
+impl<M: RawMutex, T> Deref for SendSlot<'_, M, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+    }
+}
+
+impl<M: RawMutex, T> DerefMut for SendSlot<'_, M, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value
+    }
+}
+
+impl<M: RawMutex, T> SendSlot<'_, M, T> {
+    /// Notify the channel that the sending of the value has been finalized.
+    pub fn send_done(self) {
+        self.state.lock(|s| s.push_done());
     }
 }
 
@@ -205,74 +221,97 @@ impl<'a, M: RawMutex, T> Receiver<'a, M, T> {
     }
 
     /// Attempts to receive a value over the channel.
-    pub fn try_receive(&mut self) -> Option<&mut T> {
-        self.channel.state.lock(|s| {
-            let s = &mut *s.borrow_mut();
-            match s.pop_index() {
-                Some(i) => Some(unsafe { &mut *self.channel.buf.add(i) }),
-                None => None,
-            }
+    pub fn try_receive(&mut self) -> Option<ReceiveSlot<'_, M, T>> {
+        self.channel.state.lock(|s| match s.pop_index() {
+            Some(i) => Some(ReceiveSlot {
+                value: unsafe { &mut *self.channel.buf.add(i) },
+                state: &self.channel.state,
+            }),
+            None => None,
         })
     }
 
     /// Attempts to asynchronously receive a value over the channel.
-    pub fn poll_receive(&mut self, cx: &mut Context) -> Poll<&mut T> {
-        self.channel.state.lock(|s| {
-            let s = &mut *s.borrow_mut();
-            match s.pop_index() {
-                Some(i) => Poll::Ready(unsafe { &mut *self.channel.buf.add(i) }),
-                None => {
-                    s.send_waker.register(cx.waker());
-                    Poll::Pending
-                }
+    pub fn poll_receive(&mut self, cx: &mut Context) -> Poll<ReceiveSlot<'_, M, T>> {
+        self.channel.state.lock(|s| match s.pop_index() {
+            Some(i) => Poll::Ready(ReceiveSlot {
+                value: unsafe { &mut *self.channel.buf.add(i) },
+                state: &self.channel.state,
+            }),
+            None => {
+                s.send_waker.register(cx.waker());
+                Poll::Pending
             }
         })
     }
 
     /// Asynchronously receive a value over the channel.
-    pub fn receive(&mut self) -> impl Future<Output = &mut T> {
+    pub fn receive(&mut self) -> impl Future<Output = ReceiveSlot<'_, M, T>> {
         poll_fn(|cx| {
-            self.channel.state.lock(|s| {
-                let s = &mut *s.borrow_mut();
-                match s.pop_index() {
-                    Some(i) => {
-                        let r = unsafe { &mut *self.channel.buf.add(i) };
-                        Poll::Ready(r)
-                    }
-                    None => {
-                        s.send_waker.register(cx.waker());
-                        Poll::Pending
-                    }
+            self.channel.state.lock(|s| match s.pop_index() {
+                Some(i) => Poll::Ready(ReceiveSlot {
+                    value: unsafe { &mut *self.channel.buf.add(i) },
+                    state: &self.channel.state,
+                }),
+                None => {
+                    s.send_waker.register(cx.waker());
+                    Poll::Pending
                 }
             })
         })
     }
 
-    /// Notify the channel that the receiving of the value has been finalized.
-    pub fn receive_done(&mut self) {
-        self.channel.state.lock(|s| s.borrow_mut().pop_done())
-    }
-
     /// Clears all elements in the channel.
     pub fn clear(&mut self) {
         self.channel.state.lock(|s| {
-            s.borrow_mut().clear();
+            s.clear();
         });
     }
 
     /// Returns the number of elements currently in the channel.
     pub fn len(&self) -> usize {
-        self.channel.state.lock(|s| s.borrow().len())
+        self.channel.state.lock(|s| s.len())
     }
 
     /// Returns whether the channel is empty.
     pub fn is_empty(&self) -> bool {
-        self.channel.state.lock(|s| s.borrow().is_empty())
+        self.channel.state.lock(|s| s.is_empty())
     }
 
     /// Returns whether the channel is full.
     pub fn is_full(&self) -> bool {
-        self.channel.state.lock(|s| s.borrow().is_full())
+        self.channel.state.lock(|s| s.is_full())
+    }
+}
+
+/// A slot for receiving in the channel.
+///
+/// The slot is only marked as received when [`ReceiveSlot::receive_done`] is called.
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct ReceiveSlot<'a, M: RawMutex, T> {
+    state: &'a Mutex<M, State>,
+    value: &'a mut T,
+}
+
+impl<M: RawMutex, T> Deref for ReceiveSlot<'_, M, T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        self.value
+    }
+}
+
+impl<M: RawMutex, T> DerefMut for ReceiveSlot<'_, M, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.value
+    }
+}
+
+impl<M: RawMutex, T> ReceiveSlot<'_, M, T> {
+    /// Notify the channel that the receiving of the value has been finalized.
+    pub fn receive_done(self) {
+        self.state.lock(|s| s.pop_done());
     }
 }
 
@@ -336,7 +375,6 @@ impl State {
     }
 
     fn push_done(&mut self) {
-        assert!(!self.is_full());
         self.back = self.increment(self.back);
         if self.back == self.front {
             self.full = true;
@@ -352,7 +390,6 @@ impl State {
     }
 
     fn pop_done(&mut self) {
-        assert!(!self.is_empty());
         self.front = self.increment(self.front);
         self.full = false;
         self.receive_waker.wake();

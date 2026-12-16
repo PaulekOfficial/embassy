@@ -1,7 +1,7 @@
 use crate::pac::flash::vals::Latency;
 #[cfg(stm32f1)]
 pub use crate::pac::rcc::vals::Adcpre as ADCPrescaler;
-#[cfg(stm32f3)]
+#[cfg(all(stm32f3, not(rcc_f37)))]
 pub use crate::pac::rcc::vals::Adcpres as AdcPllPrescaler;
 use crate::pac::rcc::vals::Pllsrc;
 #[cfg(all(stm32f1, not(any(stm32f105, stm32f107))))]
@@ -10,7 +10,7 @@ pub use crate::pac::rcc::vals::Pllxtpre as PllPreDiv;
 pub use crate::pac::rcc::vals::Prediv as PllPreDiv;
 pub use crate::pac::rcc::vals::{Hpre as AHBPrescaler, Pllmul as PllMul, Ppre as APBPrescaler, Sw as Sysclk};
 #[cfg(any(stm32f105, stm32f107))]
-pub use crate::pac::rcc::vals::{I2s2src, Pll2mul as Pll2Mul, Prediv1 as PllPreDiv, Prediv1src, Usbpre as UsbPre};
+pub use crate::pac::rcc::vals::{I2ssrc, Pll2mul as Pll2Mul, Prediv1 as PllPreDiv, Prediv1src, Usbpre as UsbPre};
 use crate::pac::{FLASH, RCC};
 use crate::time::Hertz;
 
@@ -84,7 +84,7 @@ pub enum HrtimClockSource {
     PllClk,
 }
 
-/// Clocks configutation
+/// Clocks configuration
 #[non_exhaustive]
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -116,9 +116,9 @@ pub struct Config {
     pub adc34: AdcClockSource,
 
     #[cfg(any(stm32f105, stm32f107))]
-    pub i2s2_src: I2s2src,
+    pub i2s2_src: I2ssrc,
     #[cfg(any(stm32f105, stm32f107))]
-    pub i2s3_src: I2s2src,
+    pub i2s3_src: I2ssrc,
 
     /// Per-peripheral kernel clock selection muxes
     pub mux: super::mux::ClockMux,
@@ -133,7 +133,7 @@ impl Config {
             hse: None,
             #[cfg(crs)]
             hsi48: Some(crate::rcc::Hsi48Config::new()),
-            sys: Sysclk::HSI,
+            sys: Sysclk::Hsi,
             pll: None,
 
             #[cfg(any(stm32f105,stm32f107))]
@@ -141,17 +141,17 @@ impl Config {
             #[cfg(any(stm32f105,stm32f107))]
             pll3: None,
             #[cfg(any(stm32f105,stm32f107))]
-            prediv2: PllPreDiv::DIV1,
+            prediv2: PllPreDiv::Div1,
 
-            ahb_pre: AHBPrescaler::DIV1,
-            apb1_pre: APBPrescaler::DIV1,
+            ahb_pre: AHBPrescaler::Div1,
+            apb1_pre: APBPrescaler::Div1,
             #[cfg(not(stm32f0))]
-            apb2_pre: APBPrescaler::DIV1,
+            apb2_pre: APBPrescaler::Div1,
             ls: crate::rcc::LsConfig::new(),
 
             #[cfg(stm32f1)]
             // ensure ADC is not out of range by default even if APB2 is maxxed out (36mhz)
-            adc_pre: ADCPrescaler::DIV6,
+            adc_pre: ADCPrescaler::Div6,
 
             #[cfg(all(stm32f3, not(rcc_f37)))]
             adc: AdcClockSource::Hclk(AdcHclkPrescaler::Div1),
@@ -159,9 +159,9 @@ impl Config {
             adc34: AdcClockSource::Hclk(AdcHclkPrescaler::Div1),
 
             #[cfg(any(stm32f105,stm32f107))]
-            i2s2_src: I2s2src::SYS,
+            i2s2_src: I2ssrc::Sys,
             #[cfg(any(stm32f105,stm32f107))]
-            i2s3_src: I2s2src::SYS,
+            i2s3_src: I2ssrc::Sys,
 
             mux: super::mux::ClockMux::default(),
         }
@@ -174,6 +174,48 @@ impl Default for Config {
     }
 }
 
+/// The clocks to bring back after Stop.
+///
+/// F3 wakes up on HSI at 8 MHz with HSE and the PLL off (RM0316 7.3.4), which runs at 0 wait
+/// states, so the flash latency never needs raising before Stop.
+#[cfg(feature = "low-power")]
+#[derive(Clone, Copy)]
+pub(crate) struct StopRestore {
+    cr: crate::pac::rcc::regs::Cr,
+    sw: Sysclk,
+}
+
+#[cfg(feature = "low-power")]
+impl StopRestore {
+    pub(crate) fn capture() -> Self {
+        Self {
+            cr: RCC.cr().read(),
+            sw: RCC.cfgr().read().sws(),
+        }
+    }
+
+    pub(crate) fn enter(&self) {}
+
+    pub(crate) fn exit(&self) {
+        let s = self.cr;
+        RCC.cr().modify(|w| w.set_hseon(w.hseon() | s.hseon()));
+        while s.hseon() && !RCC.cr().read().hserdy() {}
+
+        if s.pllon() {
+            RCC.cr().modify(|w| w.set_pllon(true));
+            while !RCC.cr().read().pllrdy() {}
+        }
+
+        if RCC.cfgr().read().sws() != self.sw {
+            RCC.cfgr().modify(|w| w.set_sw(self.sw));
+            while RCC.cfgr().read().sws() != self.sw {}
+        }
+        if !s.hsion() {
+            RCC.cr().modify(|w| w.set_hsion(false));
+        }
+    }
+}
+
 /// Initialize and Set the clock frequencies
 pub(crate) unsafe fn init(config: Config) {
     // Turn on the HSI
@@ -181,8 +223,14 @@ pub(crate) unsafe fn init(config: Config) {
     while !RCC.cr().read().hsirdy() {}
 
     // Use the HSI clock as system clock during the actual clock setup
-    RCC.cfgr().modify(|w| w.set_sw(Sysclk::HSI));
-    while RCC.cfgr().read().sws() != Sysclk::HSI {}
+    RCC.cfgr().modify(|w| w.set_sw(Sysclk::Hsi));
+    while RCC.cfgr().read().sws() != Sysclk::Hsi {}
+
+    // PLL configuration cannot be changed while PLL is enabled.
+    if RCC.cr().read().pllrdy() {
+        RCC.cr().modify(|w| w.set_pllon(false));
+        while RCC.cr().read().pllrdy() {}
+    }
 
     // Configure HSI
     let hsi = match config.hsi {
@@ -237,38 +285,44 @@ pub(crate) unsafe fn init(config: Config) {
         }
     }
 
+    // PLL3 VCO frequency, tracked for the I2S clock mux (CFGR2.I2S2SRC = PLL3).
+    #[cfg(any(stm32f105, stm32f107))]
+    let pll3_vco = config
+        .pll3
+        .and_then(|pll3| hse.map(|hse| (hse / config.prediv2) * pll3.mul));
+
     // Enable PLL
     let pll = config.pll.map(|pll| {
         let (src_val, src_freq) = match pll.src {
             #[cfg(any(rcc_f0v3, rcc_f0v4, rcc_f3v3))]
-            PllSource::HSI => (Pllsrc::HSI_DIV_PREDIV, unwrap!(hsi)),
+            PllSource::HSI => (Pllsrc::HsiDivPrediv, unwrap!(hsi)),
             #[cfg(not(any(rcc_f0v3, rcc_f0v4, rcc_f3v3)))]
             PllSource::HSI => {
-                if pll.prediv != PllPreDiv::DIV2 {
+                if pll.prediv != PllPreDiv::Div2 {
                     panic!("if PLL source is HSI, PLL prediv must be 2.");
                 }
-                (Pllsrc::HSI_DIV2, unwrap!(hsi))
+                (Pllsrc::HsiDiv2, unwrap!(hsi))
             }
             PllSource::HSE => {
                 #[cfg(any(stm32f105, stm32f107))]
-                RCC.cfgr2().modify(|w| w.set_prediv1src(Prediv1src::HSE));
+                RCC.cfgr2().modify(|w| w.set_prediv1src(Prediv1src::Hse));
 
-                (Pllsrc::HSE_DIV_PREDIV, unwrap!(hse))
+                (Pllsrc::HseDivPrediv, unwrap!(hse))
             }
             #[cfg(rcc_f0v4)]
-            PllSource::HSI48 => (Pllsrc::HSI48_DIV_PREDIV, unwrap!(hsi48)),
+            PllSource::HSI48 => (Pllsrc::Hsi48DivPrediv, unwrap!(hsi48)),
             #[cfg(any(stm32f105, stm32f107))]
             PllSource::PLL2 => {
                 if config.pll2.is_none() {
                     panic!("if PLL source is PLL2, Config::pll2 must also be set.");
                 }
-                RCC.cfgr2().modify(|w| w.set_prediv1src(Prediv1src::PLL2));
+                RCC.cfgr2().modify(|w| w.set_prediv1src(Prediv1src::Pll2));
 
                 let pll2 = unwrap!(config.pll2);
                 let in_freq = hse.unwrap() / config.prediv2;
                 let pll2freq = in_freq * pll2.mul;
 
-                (Pllsrc::HSE_DIV_PREDIV, pll2freq)
+                (Pllsrc::HseDivPrediv, pll2freq)
             }
         };
         let in_freq = src_freq / pll.prediv;
@@ -297,8 +351,8 @@ pub(crate) unsafe fn init(config: Config) {
 
     #[cfg(any(rcc_f1, rcc_f1cl, stm32f3, stm32f105, stm32f107))]
     let usb = match pll {
-        Some(Hertz(72_000_000)) => Some(crate::pac::rcc::vals::Usbpre::DIV1_5),
-        Some(Hertz(48_000_000)) => Some(crate::pac::rcc::vals::Usbpre::DIV1),
+        Some(Hertz(72_000_000)) => Some(crate::pac::rcc::vals::Usbpre::Div1_5),
+        Some(Hertz(48_000_000)) => Some(crate::pac::rcc::vals::Usbpre::Div1),
         _ => None,
     }
     .map(|usbpre| {
@@ -308,11 +362,11 @@ pub(crate) unsafe fn init(config: Config) {
 
     // Configure sysclk
     let sys = match config.sys {
-        Sysclk::HSI => unwrap!(hsi),
-        Sysclk::HSE => unwrap!(hse),
-        Sysclk::PLL1_P => unwrap!(pll),
+        Sysclk::Hsi => unwrap!(hsi),
+        Sysclk::Hse => unwrap!(hse),
+        Sysclk::Pll1P => unwrap!(pll),
         #[cfg(crs)]
-        Sysclk::HSI48 => unwrap!(hsi48),
+        Sysclk::Hsi48 => unwrap!(hsi48),
         #[cfg(not(crs))]
         _ => unreachable!(),
     };
@@ -334,17 +388,17 @@ pub(crate) unsafe fn init(config: Config) {
     #[cfg(stm32f1)]
     rcc_assert!(max::ADC.contains(&adc));
 
-    // Set latency based on HCLK frquency
+    // Set latency based on HCLK frequency
     #[cfg(stm32f0)]
     let latency = match hclk.0 {
-        ..=24_000_000 => Latency::WS0,
-        _ => Latency::WS1,
+        ..=24_000_000 => Latency::Ws0,
+        _ => Latency::Ws1,
     };
     #[cfg(any(stm32f1, stm32f3))]
     let latency = match hclk.0 {
-        ..=24_000_000 => Latency::WS0,
-        ..=48_000_000 => Latency::WS1,
-        _ => Latency::WS2,
+        ..=24_000_000 => Latency::Ws0,
+        ..=48_000_000 => Latency::Ws1,
+        _ => Latency::Ws2,
     };
     FLASH.acr().modify(|w| {
         w.set_latency(latency);
@@ -352,7 +406,7 @@ pub(crate) unsafe fn init(config: Config) {
         // different from 1 on the AHB clock.", "Half-cycle access cannot be
         // used when there is a prescaler different from 1 on the AHB clock"
         #[cfg(stm32f3)]
-        if config.ahb_pre != AHBPrescaler::DIV1 {
+        if config.ahb_pre != AHBPrescaler::Div1 {
             w.set_hlfcya(false);
             w.set_prftbe(true);
         }
@@ -374,13 +428,6 @@ pub(crate) unsafe fn init(config: Config) {
         #[cfg(stm32f1)]
         w.set_adcpre(config.adc_pre);
     });
-
-    // I2S2 and I2S3
-    #[cfg(any(stm32f105, stm32f107))]
-    {
-        RCC.cfgr2().modify(|w| w.set_i2s2src(config.i2s2_src));
-        RCC.cfgr2().modify(|w| w.set_i2s3src(config.i2s3_src));
-    }
 
     // Wait for the new prescalers to kick in
     // "The clocks are divided with the new prescaler factor from
@@ -413,17 +460,17 @@ pub(crate) unsafe fn init(config: Config) {
         match config.adc {
             AdcClockSource::Pll(adcpres) => {
                 RCC.cfgr2().modify(|w| w.set_adc12pres(adcpres));
-                common.ccr().modify(|w| w.set_ckmode(Ckmode::ASYNCHRONOUS));
+                common.ccr().modify(|w| w.set_ckmode(Ckmode::Asynchronous));
 
                 unwrap!(pll) / adcpres
             }
             AdcClockSource::Hclk(adcpres) => {
-                assert!(!(adcpres == AdcHclkPrescaler::Div1 && config.ahb_pre != AHBPrescaler::DIV1));
+                assert!(!(adcpres == AdcHclkPrescaler::Div1 && config.ahb_pre != AHBPrescaler::Div1));
 
                 let (div, ckmode) = match adcpres {
-                    AdcHclkPrescaler::Div1 => (1u32, Ckmode::SYNC_DIV1),
-                    AdcHclkPrescaler::Div2 => (2u32, Ckmode::SYNC_DIV2),
-                    AdcHclkPrescaler::Div4 => (4u32, Ckmode::SYNC_DIV4),
+                    AdcHclkPrescaler::Div1 => (1u32, Ckmode::SyncDiv1),
+                    AdcHclkPrescaler::Div2 => (2u32, Ckmode::SyncDiv2),
+                    AdcHclkPrescaler::Div4 => (4u32, Ckmode::SyncDiv4),
                 };
                 common.ccr().modify(|w| w.set_ckmode(ckmode));
 
@@ -442,17 +489,17 @@ pub(crate) unsafe fn init(config: Config) {
         match config.adc34 {
             AdcClockSource::Pll(adcpres) => {
                 RCC.cfgr2().modify(|w| w.set_adc34pres(adcpres));
-                common.ccr().modify(|w| w.set_ckmode(Ckmode::ASYNCHRONOUS));
+                common.ccr().modify(|w| w.set_ckmode(Ckmode::Asynchronous));
 
                 unwrap!(pll) / adcpres
             }
             AdcClockSource::Hclk(adcpres) => {
-                assert!(!(adcpres == AdcHclkPrescaler::Div1 && config.ahb_pre != AHBPrescaler::DIV1));
+                assert!(!(adcpres == AdcHclkPrescaler::Div1 && config.ahb_pre != AHBPrescaler::Div1));
 
                 let (div, ckmode) = match adcpres {
-                    AdcHclkPrescaler::Div1 => (1u32, Ckmode::SYNC_DIV1),
-                    AdcHclkPrescaler::Div2 => (2u32, Ckmode::SYNC_DIV2),
-                    AdcHclkPrescaler::Div4 => (4u32, Ckmode::SYNC_DIV4),
+                    AdcHclkPrescaler::Div1 => (1u32, Ckmode::SyncDiv1),
+                    AdcHclkPrescaler::Div2 => (2u32, Ckmode::SyncDiv2),
+                    AdcHclkPrescaler::Div4 => (4u32, Ckmode::SyncDiv4),
                 };
                 common.ccr().modify(|w| w.set_ckmode(ckmode));
 
@@ -473,7 +520,7 @@ pub(crate) unsafe fn init(config: Config) {
             let pll = unwrap!(pll);
             assert!((pclk2 == pll) || (pclk2 * 2u32 == pll));
 
-            RCC.cfgr3().modify(|w| w.set_hrtim1sw(Timsw::PLL1_P));
+            RCC.cfgr3().modify(|w| w.set_hrtim1sw(Timsw::Pll1PMul2));
 
             Some(pll * 2u32)
         }
@@ -486,6 +533,20 @@ pub(crate) unsafe fn init(config: Config) {
         super::disable_hsi48();
     }
 
+    // Fold the legacy i2s2_src/i2s3_src fields into the generated I2S clock mux
+    // so that mux.init() below is the single writer of CFGR2.I2SxSRC.
+    #[cfg(any(stm32f105, stm32f107))]
+    let mut config = config;
+    #[cfg(any(stm32f105, stm32f107))]
+    {
+        if config.mux.i2s2src == I2ssrc::Sys && config.i2s2_src != I2ssrc::Sys {
+            config.mux.i2s2src = config.i2s2_src;
+        }
+        if config.mux.i2s3src == I2ssrc::Sys && config.i2s3_src != I2ssrc::Sys {
+            config.mux.i2s3src = config.i2s3_src;
+        }
+    }
+
     config.mux.init();
 
     set_clocks!(
@@ -493,6 +554,9 @@ pub(crate) unsafe fn init(config: Config) {
         hse: hse,
         pll1_p: pll,
         sys: Some(sys),
+        // Selected only when RCC_CFGR.I2SSRC points at the external I2S_CKIN
+        // pin; the I2S clock mux panics because this clock never runs.
+        i2s_ckin: None,
         pclk1: Some(pclk1),
         pclk2: Some(pclk2),
         pclk1_tim: Some(pclk1_tim),
@@ -506,6 +570,8 @@ pub(crate) unsafe fn init(config: Config) {
         hsi48: hsi48,
         #[cfg(any(rcc_f1, rcc_f1cl, stm32f3))]
         usb: usb,
+        #[cfg(any(stm32f105, stm32f107))]
+        pll3_vco: pll3_vco,
         lse: None,
     );
 }

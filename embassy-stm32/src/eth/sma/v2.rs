@@ -1,9 +1,10 @@
 use embassy_hal_internal::Peri;
 pub(crate) use regs::{Macmdioar as AddressRegister, Macmdiodr as DataRegister};
 use stm32_metapac::eth::regs;
+use stm32_metapac::eth::vals::{Cr, Goc};
 
 use super::{Instance, StationManagement};
-use crate::eth::{MDCPin, MDIOPin};
+use crate::eth::{Error, MDCPin, MDIOPin, wait_for};
 use crate::gpio::{AfType, Flex, OutputType, Speed};
 
 /// Station Management Agent.
@@ -21,9 +22,23 @@ impl<'d, T: Instance> Sma<'d, T> {
     pub fn new(peri: Peri<'d, T>, mdio: Peri<'d, impl MDIOPin<T>>, mdc: Peri<'d, impl MDCPin<T>>) -> Self {
         // Enable necessary clocks.
         critical_section::with(|_| {
+            #[cfg(eth_v2)]
             crate::pac::RCC.ahb1enr().modify(|w| {
                 w.set_ethen(true);
-            })
+            });
+            #[cfg(eth_v2b)]
+            crate::pac::RCC.ahb1enr().modify(|w| {
+                #[cfg(not(stm32h5ef))]
+                w.set_eth1en(true);
+
+                #[cfg(stm32h5ef)]
+                w.set_ethen(true);
+            });
+            #[cfg(eth_v2a)]
+            crate::pac::RCC.ahb5enr().modify(|w| {
+                w.set_eth1en(true);
+                w.set_eth1macen(true);
+            });
         });
 
         let hclk = unsafe { crate::rcc::get_freqs().hclk1.to_hertz() };
@@ -31,6 +46,7 @@ impl<'d, T: Instance> Sma<'d, T> {
         let hclk_mhz = hclk.0 / 1_000_000;
 
         // Set the MDC clock frequency in the range 1MHz - 2.5MHz
+        #[cfg(not(eth_v2a))]
         let clock_range = match hclk_mhz {
             0..=34 => 2,    // Divide by 16
             35..=59 => 3,   // Divide by 26
@@ -41,6 +57,19 @@ impl<'d, T: Instance> Sma<'d, T> {
             _ => {
                 panic!("HCLK results in MDC clock > 2.5MHz even for the highest CSR clock divider")
             }
+        };
+        // The eth_v2a MAC supports two extra dividers for higher HCLK
+        // frequencies. Boundaries match the ST HAL (HAL_ETH_SetMDIOClockRange).
+        #[cfg(eth_v2a)]
+        let clock_range = match hclk_mhz {
+            0..=34 => 2,    // Divide by 16
+            35..=59 => 3,   // Divide by 26
+            60..=99 => 0,   // Divide by 42
+            100..=149 => 1, // Divide by 62
+            150..=249 => 4, // Divide by 102
+            250..=299 => 5, // Divide by 124
+            300..=499 => 6, // Divide by 204
+            _ => 7,         // Divide by 324
         };
 
         Self {
@@ -54,35 +83,46 @@ impl<'d, T: Instance> Sma<'d, T> {
     }
 }
 
+fn wait_for_idle<T: Instance>() -> Result<(), Error> {
+    let (address, _) = T::regs();
+    let idle = || !address.read().mb();
+    if wait_for(idle, 1_000) {
+        Ok(())
+    } else {
+        Err(Error::MdioTimeout)
+    }
+}
+
 impl<T: Instance> StationManagement for Sma<'_, T> {
-    fn smi_read(&mut self, phy_addr: u8, reg: u8) -> u16 {
+    fn smi_read(&mut self, phy_addr: u8, reg: u8) -> Result<u16, Error> {
+        wait_for_idle::<T>()?;
         let (macmdioar, macmdiodr) = T::regs();
 
         macmdioar.modify(|w| {
             w.set_pa(phy_addr);
             w.set_rda(reg);
-            w.set_goc(0b11); // read
-            w.set_cr(self.clock_range);
+            w.set_goc(Goc::Read);
+            w.set_cr(Cr::from_bits(self.clock_range));
             w.set_mb(true);
         });
 
-        while macmdioar.read().mb() {}
-
-        macmdiodr.read().md()
+        wait_for_idle::<T>()?;
+        Ok(macmdiodr.read().md())
     }
 
-    fn smi_write(&mut self, phy_addr: u8, reg: u8, val: u16) {
+    fn smi_write(&mut self, phy_addr: u8, reg: u8, val: u16) -> Result<(), Error> {
+        wait_for_idle::<T>()?;
         let (macmdioar, macmdiodr) = T::regs();
 
         macmdiodr.write(|w| w.set_md(val));
         macmdioar.modify(|w| {
             w.set_pa(phy_addr);
             w.set_rda(reg);
-            w.set_goc(0b01); // write
-            w.set_cr(self.clock_range);
+            w.set_goc(Goc::Write);
+            w.set_cr(Cr::from_bits(self.clock_range));
             w.set_mb(true);
         });
 
-        while macmdioar.read().mb() {}
+        wait_for_idle::<T>()
     }
 }

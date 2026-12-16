@@ -5,17 +5,18 @@
 //! All other devices (as of 2023-12-28) use [`v2`](super::v2) instead.
 
 use core::future::poll_fn;
+use core::mem::DropGuard;
 use core::task::Poll;
 
 use embassy_embedded_hal::SetConfig;
 use embassy_futures::select::{Either, select};
-use embassy_hal_internal::drop::OnDrop;
 use embedded_hal_1::i2c::Operation;
 use mode::Master;
 
 use super::*;
 use crate::mode::Mode as PeriMode;
 use crate::pac::i2c;
+use crate::rcc::{PowerMode, WakeGuard};
 
 // /!\                      /!\
 // /!\ Implementation note! /!\
@@ -155,11 +156,22 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
 
     fn write_bytes(
         &mut self,
-        address: u8,
+        address: Address,
         write_buffer: &[u8],
         timeout: Timeout,
         frame: FrameOptions,
     ) -> Result<(), Error> {
+        // Return early if there are no bytes to transmit and no START to send.
+        // If send_start is true the empty check is handled after the address phase.
+        if write_buffer.is_empty() && !frame.send_start() {
+            if frame.send_stop() {
+                self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+            }
+            return Ok(());
+        }
+
+        let mut data_offset = 0usize;
+
         if frame.send_start() {
             // Send a START condition
 
@@ -177,22 +189,51 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
                 return Err(Error::Arbitration);
             }
 
-            // Set up current address we're trying to talk to
-            self.info.regs.dr().write(|reg| reg.set_dr(address << 1));
+            // Send address, handling ADD10 for 10-bit and reserved-range 7-bit addresses.
+            // data_offset tracks bytes consumed from write_buffer during the address phase
+            // (reserved-range 7-bit addresses use the first data byte as the "second address
+            // byte" to satisfy the ADD10 hardware sequence).
+            self.info.regs.dr().write(|reg| reg.set_dr(address.write_header()));
 
-            // Wait until address was sent
-            // Wait for the address to be acknowledged
-            // Check for any I2C errors. If a NACK occurs, the ADDR bit will never be set.
+            data_offset = if matches!(address, Address::TenBit(_)) || address.is_reserved_range() {
+                // Wait for ADD10 (peripheral detected 10-bit header pattern on wire)
+                while !Self::check_and_clear_error_flags(self.info)?.add10() {
+                    timeout.check()?;
+                }
+                match address {
+                    Address::TenBit(addr) => {
+                        self.info.regs.dr().write(|reg| reg.set_dr(addr as u8));
+                        0
+                    }
+                    _ => {
+                        // Reserved-range 7-bit: feed first data byte to complete ADD10 sequence.
+                        // The device already ACK'd the address and expects data next.
+                        let byte = write_buffer.first().copied().unwrap_or(0);
+                        self.info.regs.dr().write(|reg| reg.set_dr(byte));
+                        usize::from(!write_buffer.is_empty())
+                    }
+                }
+            } else {
+                0
+            };
+
+            // Wait for ADDR (set after address ACK for 7-bit, or second byte ACK for 10-bit)
             while !Self::check_and_clear_error_flags(self.info)?.addr() {
                 timeout.check()?;
             }
-
-            // Clear condition by reading SR2
             let _ = self.info.regs.sr2().read();
+
+            // Return early if there are no bytes left to transmit.
+            if write_buffer.len() <= data_offset {
+                if frame.send_stop() {
+                    self.info.regs.cr1().modify(|w| w.set_stop(true));
+                }
+                return Ok(());
+            }
         }
 
         // Send bytes
-        for c in write_buffer {
+        for c in &write_buffer[data_offset..] {
             self.send_byte(*c, timeout)?;
         }
 
@@ -252,7 +293,7 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
 
     fn blocking_read_timeout(
         &mut self,
-        address: u8,
+        address: Address,
         read_buffer: &mut [u8],
         timeout: Timeout,
         frame: FrameOptions,
@@ -278,17 +319,54 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
                 return Err(Error::Arbitration);
             }
 
-            // Set up current address we're trying to talk to
-            self.info.regs.dr().write(|reg| reg.set_dr((address << 1) + 1));
+            match address {
+                Address::TenBit(addr) => {
+                    // 10-bit read: write phase (header + second byte), then repeated START with read header.
+                    self.info.regs.dr().write(|reg| reg.set_dr(address.write_header()));
 
-            // Wait until address was sent
-            // Wait for the address to be acknowledged
-            while !Self::check_and_clear_error_flags(self.info)?.addr() {
-                timeout.check()?;
+                    while !Self::check_and_clear_error_flags(self.info)?.add10() {
+                        timeout.check()?;
+                    }
+
+                    self.info.regs.dr().write(|reg| reg.set_dr(addr as u8));
+
+                    while !Self::check_and_clear_error_flags(self.info)?.addr() {
+                        timeout.check()?;
+                    }
+                    let _ = self.info.regs.sr2().read();
+
+                    // Repeated START for read phase
+                    self.info.regs.cr1().modify(|reg| {
+                        reg.set_start(true);
+                        reg.set_ack(true);
+                    });
+
+                    while !Self::check_and_clear_error_flags(self.info)?.start() {
+                        timeout.check()?;
+                    }
+
+                    if self.info.regs.cr1().read().start() || !self.info.regs.sr2().read().msl() {
+                        return Err(Error::Arbitration);
+                    }
+
+                    // Read header (R/W=1) — ADDR set directly, no ADD10
+                    self.info.regs.dr().write(|reg| reg.set_dr(address.read_header()));
+
+                    while !Self::check_and_clear_error_flags(self.info)?.addr() {
+                        timeout.check()?;
+                    }
+                    let _ = self.info.regs.sr2().read();
+                }
+                _ => {
+                    // 7-bit read: R/W=1 never triggers ADD10, even for reserved-range addresses.
+                    self.info.regs.dr().write(|reg| reg.set_dr(address.read_header()));
+
+                    while !Self::check_and_clear_error_flags(self.info)?.addr() {
+                        timeout.check()?;
+                    }
+                    let _ = self.info.regs.sr2().read();
+                }
             }
-
-            // Clear condition by reading SR2
-            let _ = self.info.regs.sr2().read();
         }
 
         // Receive bytes into buffer
@@ -314,13 +392,23 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
     }
 
     /// Blocking read.
-    pub fn blocking_read(&mut self, address: u8, read_buffer: &mut [u8]) -> Result<(), Error> {
-        self.blocking_read_timeout(address, read_buffer, self.timeout(), FrameOptions::FirstAndLastFrame)
+    pub fn blocking_read(&mut self, address: impl Into<Address>, read_buffer: &mut [u8]) -> Result<(), Error> {
+        self.blocking_read_timeout(
+            address.into(),
+            read_buffer,
+            self.timeout(),
+            FrameOptions::FirstAndLastFrame,
+        )
     }
 
     /// Blocking write.
-    pub fn blocking_write(&mut self, address: u8, write_buffer: &[u8]) -> Result<(), Error> {
-        self.write_bytes(address, write_buffer, self.timeout(), FrameOptions::FirstAndLastFrame)?;
+    pub fn blocking_write(&mut self, address: impl Into<Address>, write_buffer: &[u8]) -> Result<(), Error> {
+        self.write_bytes(
+            address.into(),
+            write_buffer,
+            self.timeout(),
+            FrameOptions::FirstAndLastFrame,
+        )?;
 
         // Fallthrough is success
         Ok(())
@@ -329,21 +417,17 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
     /// Blocking write, restart, read.
     pub fn blocking_write_read(
         &mut self,
-        address: u8,
+        address: impl Into<Address>,
         write_buffer: &[u8],
         read_buffer: &mut [u8],
     ) -> Result<(), Error> {
-        // Check empty read buffer before starting transaction. Otherwise, we would not generate the
-        // stop condition below.
         if read_buffer.is_empty() {
             return Err(Error::Overrun);
         }
-
         let timeout = self.timeout();
-
+        let address: Address = address.into();
         self.write_bytes(address, write_buffer, timeout, FrameOptions::FirstFrame)?;
         self.blocking_read_timeout(address, read_buffer, timeout, FrameOptions::FirstAndLastFrame)?;
-
         Ok(())
     }
 
@@ -352,20 +436,34 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
     /// Consecutive operations of same type are merged. See [transaction contract] for details.
     ///
     /// [transaction contract]: embedded_hal_1::i2c::I2c::transaction
-    pub fn blocking_transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Error> {
+    pub fn blocking_transaction(
+        &mut self,
+        address: impl Into<Address>,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Error> {
+        self.blocking_transaction_inner(address, operations)
+    }
+
+    pub(crate) fn blocking_transaction_inner<O: TransactionOp>(
+        &mut self,
+        address: impl Into<Address>,
+        operations: &mut [O],
+    ) -> Result<(), Error> {
         let timeout = self.timeout();
+        let address: Address = address.into();
 
         for (op, frame) in operation_frames(operations)? {
-            match op {
-                Operation::Read(read_buffer) => self.blocking_read_timeout(address, read_buffer, timeout, frame)?,
-                Operation::Write(write_buffer) => self.write_bytes(address, write_buffer, timeout, frame)?,
+            if let Some(read_buffer) = op.read_buf() {
+                self.blocking_read_timeout(address, read_buffer, timeout, frame)?;
+            } else if let Some(write_buffer) = op.write_buf() {
+                self.write_bytes(address, write_buffer, timeout, frame)?;
             }
         }
 
         Ok(())
     }
 
-    /// Can be used by both blocking and async implementations  
+    /// Can be used by both blocking and async implementations
     #[inline] // pretty sure this should always be inlined
     fn enable_interrupts(info: &'static Info) {
         // The interrupt handler disables interrupts globally, so we need to re-enable them
@@ -388,7 +486,20 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
 }
 
 impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
-    async fn write_frame(&mut self, address: u8, write_buffer: &[u8], frame: FrameOptions) -> Result<(), Error> {
+    async fn write_frame(&mut self, address: Address, write_buffer: &[u8], frame: FrameOptions) -> Result<(), Error> {
+        let timeout = self.timeout();
+
+        // Return early if there are no bytes to transmit and no START to send.
+        // If send_start is true the empty check is handled after the address phase.
+        if write_buffer.is_empty() && !frame.send_start() {
+            if frame.send_stop() {
+                self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+            }
+            return Ok(());
+        }
+
+        let mut data_offset = 0usize;
+
         self.info.regs.cr2().modify(|w| {
             // Note: Do not enable the ITBUFEN bit in the I2C_CR2 register if DMA is used for
             // reception.
@@ -402,7 +513,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         // Sentinel to disable transfer when an error occurs or future is canceled.
         // TODO: Generate STOP condition on cancel?
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             self.info.regs.cr2().modify(|w| {
                 w.set_dmaen(false);
                 w.set_iterren(false);
@@ -417,59 +528,105 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             });
 
             // Wait until START condition was generated
-            poll_fn(|cx| {
-                self.state.waker.register(cx.waker());
+            timeout
+                .with(poll_fn(|cx| {
+                    self.state.waker.register(cx.waker());
 
-                match Self::check_and_clear_error_flags(self.info) {
-                    Err(e) => Poll::Ready(Err(e)),
-                    Ok(sr1) => {
-                        if sr1.start() {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            // When pending, (re-)enable interrupts to wake us up.
-                            Self::enable_interrupts(self.info);
-                            Poll::Pending
+                    match Self::check_and_clear_error_flags(self.info) {
+                        Err(e) => Poll::Ready(Err(e)),
+                        Ok(sr1) => {
+                            if sr1.start() {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                // When pending, (re-)enable interrupts to wake us up.
+                                Self::enable_interrupts(self.info);
+                                Poll::Pending
+                            }
                         }
                     }
-                }
-            })
-            .await?;
+                }))
+                .await?;
 
             // Check if we were the ones to generate START
             if self.info.regs.cr1().read().start() || !self.info.regs.sr2().read().msl() {
                 return Err(Error::Arbitration);
             }
 
-            // Set up current address we're trying to talk to
-            self.info.regs.dr().write(|reg| reg.set_dr(address << 1));
+            // Send address, handling ADD10 for 10-bit and reserved-range 7-bit addresses.
+            self.info.regs.dr().write(|reg| reg.set_dr(address.write_header()));
 
-            // Wait for the address to be acknowledged
-            poll_fn(|cx| {
-                self.state.waker.register(cx.waker());
+            if matches!(address, Address::TenBit(_)) || address.is_reserved_range() {
+                // Wait for ADD10
+                timeout
+                    .with(poll_fn(|cx| {
+                        self.state.waker.register(cx.waker());
 
-                match Self::check_and_clear_error_flags(self.info) {
-                    Err(e) => {
-                        // Send STOP condition, otherwise SCL will remain low forever.
-                        trace!("I2C master: address not acknowledged, send stop");
-                        self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                        match Self::check_and_clear_error_flags(self.info) {
+                            Err(e) => {
+                                self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                                Poll::Ready(Err(e))
+                            }
+                            Ok(sr1) => {
+                                if sr1.add10() {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Self::enable_interrupts(self.info);
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                    }))
+                    .await?;
 
-                        Poll::Ready(Err(e))
+                // Write second byte: addr[7:0] for 10-bit, first data byte for reserved-range 7-bit
+                match address {
+                    Address::TenBit(addr) => {
+                        self.info.regs.dr().write(|reg| reg.set_dr(addr as u8));
                     }
-                    Ok(sr1) => {
-                        if sr1.addr() {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            // When pending, (re-)enable interrupts to wake us up.
-                            Self::enable_interrupts(self.info);
-                            Poll::Pending
+                    _ => {
+                        let byte = write_buffer.first().copied().unwrap_or(0);
+                        self.info.regs.dr().write(|reg| reg.set_dr(byte));
+                        if !write_buffer.is_empty() {
+                            data_offset = 1;
                         }
                     }
                 }
-            })
-            .await?;
+            }
+
+            // Wait for ADDR
+            timeout
+                .with(poll_fn(|cx| {
+                    self.state.waker.register(cx.waker());
+
+                    match Self::check_and_clear_error_flags(self.info) {
+                        Err(e) => {
+                            trace!("I2C master: address not acknowledged, send stop");
+                            self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                            Poll::Ready(Err(e))
+                        }
+                        Ok(sr1) => {
+                            if sr1.addr() {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Self::enable_interrupts(self.info);
+                                Poll::Pending
+                            }
+                        }
+                    }
+                }))
+                .await?;
 
             // Clear condition by reading SR2
             self.info.regs.sr2().read();
+
+            // Return early if there are no bytes left to transmit.
+            if write_buffer.len() <= data_offset {
+                if frame.send_stop() {
+                    self.info.regs.cr1().modify(|w| w.set_stop(true));
+                }
+                drop(on_drop);
+                return Ok(());
+            }
         }
 
         let dma_transfer = unsafe {
@@ -480,7 +637,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             self.tx_dma
                 .as_mut()
                 .unwrap()
-                .write(write_buffer, dst, Default::default())
+                .write(&write_buffer[data_offset..], dst, Default::default())
         };
 
         // Wait for bytes to be sent, or an error to occur.
@@ -514,23 +671,24 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
         //
         // 18.3.8 "Master transmitter: In the interrupt routine after the EOT interrupt, disable DMA
         // requests then wait for a BTF event before programming the Stop condition."
-        poll_fn(|cx| {
-            self.state.waker.register(cx.waker());
+        timeout
+            .with(poll_fn(|cx| {
+                self.state.waker.register(cx.waker());
 
-            match Self::check_and_clear_error_flags(self.info) {
-                Err(e) => Poll::Ready(Err(e)),
-                Ok(sr1) => {
-                    if sr1.btf() {
-                        Poll::Ready(Ok(()))
-                    } else {
-                        // When pending, (re-)enable interrupts to wake us up.
-                        Self::enable_interrupts(self.info);
-                        Poll::Pending
+                match Self::check_and_clear_error_flags(self.info) {
+                    Err(e) => Poll::Ready(Err(e)),
+                    Ok(sr1) => {
+                        if sr1.btf() {
+                            Poll::Ready(Ok(()))
+                        } else {
+                            // When pending, (re-)enable interrupts to wake us up.
+                            Self::enable_interrupts(self.info);
+                            Poll::Pending
+                        }
                     }
                 }
-            }
-        })
-        .await?;
+            }))
+            .await?;
 
         if frame.send_stop() {
             self.info.regs.cr1().modify(|w| {
@@ -545,30 +703,31 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
     }
 
     /// Write.
-    pub async fn write(&mut self, address: u8, write_buffer: &[u8]) -> Result<(), Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
-        self.write_frame(address, write_buffer, FrameOptions::FirstAndLastFrame)
+    pub async fn write(&mut self, address: impl Into<Address>, write_buffer: &[u8]) -> Result<(), Error> {
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
+        self.write_frame(address.into(), write_buffer, FrameOptions::FirstAndLastFrame)
             .await?;
 
         Ok(())
     }
 
     /// Read.
-    pub async fn read(&mut self, address: u8, read_buffer: &mut [u8]) -> Result<(), Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
-        self.read_frame(address, read_buffer, FrameOptions::FirstAndLastFrame)
+    pub async fn read(&mut self, address: impl Into<Address>, read_buffer: &mut [u8]) -> Result<(), Error> {
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
+        self.read_frame(address.into(), read_buffer, FrameOptions::FirstAndLastFrame)
             .await?;
 
         Ok(())
     }
 
-    async fn read_frame(&mut self, address: u8, read_buffer: &mut [u8], frame: FrameOptions) -> Result<(), Error> {
+    async fn read_frame(&mut self, address: Address, read_buffer: &mut [u8], frame: FrameOptions) -> Result<(), Error> {
         if read_buffer.is_empty() {
             return Err(Error::Overrun);
         }
 
         // Some branches below depend on whether the buffer contains only a single byte.
         let single_byte = read_buffer.len() == 1;
+        let timeout = self.timeout();
 
         self.info.regs.cr2().modify(|w| {
             // Note: Do not enable the ITBUFEN bit in the I2C_CR2 register if DMA is used for
@@ -585,7 +744,7 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
 
         // Sentinel to disable transfer when an error occurs or future is canceled.
         // TODO: Generate STOP condition on cancel?
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             self.info.regs.cr2().modify(|w| {
                 w.set_dmaen(false);
                 w.set_iterren(false);
@@ -601,56 +760,142 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
             });
 
             // Wait until START condition was generated
-            poll_fn(|cx| {
-                self.state.waker.register(cx.waker());
+            timeout
+                .with(poll_fn(|cx| {
+                    self.state.waker.register(cx.waker());
 
-                match Self::check_and_clear_error_flags(self.info) {
-                    Err(e) => Poll::Ready(Err(e)),
-                    Ok(sr1) => {
-                        if sr1.start() {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            // When pending, (re-)enable interrupts to wake us up.
-                            Self::enable_interrupts(self.info);
-                            Poll::Pending
+                    match Self::check_and_clear_error_flags(self.info) {
+                        Err(e) => Poll::Ready(Err(e)),
+                        Ok(sr1) => {
+                            if sr1.start() {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                // When pending, (re-)enable interrupts to wake us up.
+                                Self::enable_interrupts(self.info);
+                                Poll::Pending
+                            }
                         }
                     }
-                }
-            })
-            .await?;
+                }))
+                .await?;
 
             // Check if we were the ones to generate START
             if self.info.regs.cr1().read().start() || !self.info.regs.sr2().read().msl() {
                 return Err(Error::Arbitration);
             }
 
-            // Set up current address we're trying to talk to
-            self.info.regs.dr().write(|reg| reg.set_dr((address << 1) + 1));
+            if let Address::TenBit(addr) = address {
+                // 10-bit read: write phase (header + second byte), then repeated START with read header.
+                self.info.regs.dr().write(|reg| reg.set_dr(address.write_header()));
 
-            // Wait for the address to be acknowledged
-            poll_fn(|cx| {
-                self.state.waker.register(cx.waker());
+                // Wait for ADD10
+                timeout
+                    .with(poll_fn(|cx| {
+                        self.state.waker.register(cx.waker());
 
-                match Self::check_and_clear_error_flags(self.info) {
-                    Err(e) => {
-                        // Send STOP condition, otherwise SCL will remain low forever.
-                        trace!("I2C master: address not acknowledged, send stop");
-                        self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                        match Self::check_and_clear_error_flags(self.info) {
+                            Err(e) => {
+                                self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                                Poll::Ready(Err(e))
+                            }
+                            Ok(sr1) => {
+                                if sr1.add10() {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Self::enable_interrupts(self.info);
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                    }))
+                    .await?;
 
-                        Poll::Ready(Err(e))
-                    }
-                    Ok(sr1) => {
-                        if sr1.addr() {
-                            Poll::Ready(Ok(()))
-                        } else {
-                            // When pending, (re-)enable interrupts to wake us up.
-                            Self::enable_interrupts(self.info);
-                            Poll::Pending
+                // Write second address byte
+                self.info.regs.dr().write(|reg| reg.set_dr(addr as u8));
+
+                // Wait for ADDR
+                timeout
+                    .with(poll_fn(|cx| {
+                        self.state.waker.register(cx.waker());
+
+                        match Self::check_and_clear_error_flags(self.info) {
+                            Err(e) => {
+                                self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                                Poll::Ready(Err(e))
+                            }
+                            Ok(sr1) => {
+                                if sr1.addr() {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Self::enable_interrupts(self.info);
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                    }))
+                    .await?;
+
+                // Clear ADDR
+                self.info.regs.sr2().read();
+
+                // Repeated START for read phase
+                self.info.regs.cr1().modify(|reg| {
+                    reg.set_start(true);
+                    reg.set_ack(true);
+                });
+
+                // Wait for SB
+                timeout
+                    .with(poll_fn(|cx| {
+                        self.state.waker.register(cx.waker());
+
+                        match Self::check_and_clear_error_flags(self.info) {
+                            Err(e) => Poll::Ready(Err(e)),
+                            Ok(sr1) => {
+                                if sr1.start() {
+                                    Poll::Ready(Ok(()))
+                                } else {
+                                    Self::enable_interrupts(self.info);
+                                    Poll::Pending
+                                }
+                            }
+                        }
+                    }))
+                    .await?;
+
+                if self.info.regs.cr1().read().start() || !self.info.regs.sr2().read().msl() {
+                    return Err(Error::Arbitration);
+                }
+
+                // Read header (R/W=1) — ADDR set directly, no ADD10
+                self.info.regs.dr().write(|reg| reg.set_dr(address.read_header()));
+            } else {
+                // 7-bit read: R/W=1 never triggers ADD10, even for reserved-range addresses.
+                self.info.regs.dr().write(|reg| reg.set_dr(address.read_header()));
+            }
+
+            // Wait for ADDR
+            timeout
+                .with(poll_fn(|cx| {
+                    self.state.waker.register(cx.waker());
+
+                    match Self::check_and_clear_error_flags(self.info) {
+                        Err(e) => {
+                            trace!("I2C master: address not acknowledged, send stop");
+                            self.info.regs.cr1().modify(|reg| reg.set_stop(true));
+                            Poll::Ready(Err(e))
+                        }
+                        Ok(sr1) => {
+                            if sr1.addr() {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Self::enable_interrupts(self.info);
+                                Poll::Pending
+                            }
                         }
                     }
-                }
-            })
-            .await?;
+                }))
+                .await?;
 
             // 18.3.8: When a single byte must be received: the NACK must be programmed during EV6
             // event, i.e. program ACK=0 when ADDR=1, before clearing ADDR flag.
@@ -725,14 +970,17 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
     }
 
     /// Write, restart, read.
-    pub async fn write_read(&mut self, address: u8, write_buffer: &[u8], read_buffer: &mut [u8]) -> Result<(), Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
-        // Check empty read buffer before starting transaction. Otherwise, we would not generate the
-        // stop condition below.
+    pub async fn write_read(
+        &mut self,
+        address: impl Into<Address>,
+        write_buffer: &[u8],
+        read_buffer: &mut [u8],
+    ) -> Result<(), Error> {
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
         if read_buffer.is_empty() {
             return Err(Error::Overrun);
         }
-
+        let address: Address = address.into();
         self.write_frame(address, write_buffer, FrameOptions::FirstFrame)
             .await?;
         self.read_frame(address, read_buffer, FrameOptions::FirstAndLastFrame)
@@ -744,8 +992,13 @@ impl<'d, IM: MasterMode> I2c<'d, Async, IM> {
     /// Consecutive operations of same type are merged. See [transaction contract] for details.
     ///
     /// [transaction contract]: embedded_hal_1::i2c::I2c::transaction
-    pub async fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
+    pub async fn transaction(
+        &mut self,
+        address: impl Into<Address>,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Error> {
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
+        let address: Address = address.into();
         for (op, frame) in operation_frames(operations)? {
             match op {
                 Operation::Read(read_buffer) => self.read_frame(address, read_buffer, frame).await?,
@@ -765,8 +1018,8 @@ enum Mode {
 impl Mode {
     fn f_s(&self) -> i2c::vals::FS {
         match self {
-            Mode::Fast => i2c::vals::FS::FAST,
-            Mode::Standard => i2c::vals::FS::STANDARD,
+            Mode::Fast => i2c::vals::FS::Fast,
+            Mode::Standard => i2c::vals::FS::Standard,
         }
     }
 }
@@ -779,8 +1032,8 @@ enum Duty {
 impl Duty {
     fn duty(&self) -> i2c::vals::Duty {
         match self {
-            Duty::Duty2_1 => i2c::vals::Duty::DUTY2_1,
-            Duty::Duty16_9 => i2c::vals::Duty::DUTY16_9,
+            Duty::Duty2_1 => i2c::vals::Duty::Duty2_1,
+            Duty::Duty16_9 => i2c::vals::Duty::Duty16_9,
         }
     }
 }
@@ -815,7 +1068,7 @@ enum ReceiveResult {
 enum SlaveTermination {
     /// STOP condition received - normal end of transaction
     Stop,
-    /// RESTART condition received - master starting new transaction  
+    /// RESTART condition received - master starting new transaction
     Restart,
     /// NACK received - normal end of read transaction
     Nack,
@@ -823,17 +1076,17 @@ enum SlaveTermination {
 
 impl<'d, M: PeriMode> I2c<'d, M, Master> {
     /// Configure the I2C driver for slave operations, allowing for the driver to be used as a slave and a master (multimaster)
-    pub fn into_slave_multimaster(mut self, slave_addr_config: SlaveAddrConfig) -> I2c<'d, M, MultiMaster> {
+    pub fn into_slave_multimaster(self, slave_addr_config: SlaveAddrConfig) -> I2c<'d, M, MultiMaster> {
         let mut slave = I2c {
             info: self.info,
             state: self.state,
             kernel_clock: self.kernel_clock,
-            tx_dma: self.tx_dma.take(), // Use take() to move ownership
-            rx_dma: self.rx_dma.take(), // Use take() to move ownership
+            tx_dma: self.tx_dma,
+            rx_dma: self.rx_dma,
             #[cfg(feature = "time")]
             timeout: self.timeout,
-            _phantom: PhantomData,
-            _phantom2: PhantomData,
+            _marker: PhantomData,
+            _marker2: PhantomData,
             _drop_guard: self._drop_guard, // Move the drop guard
         };
         slave.init_slave(slave_addr_config);
@@ -893,13 +1146,13 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
                 self.info.regs.oar1().write(|reg| {
                     let hw_addr = (addr as u16) << 1; // Address in bits [7:1]
                     reg.set_add(hw_addr);
-                    reg.set_addmode(i2c::vals::Addmode::BIT7);
+                    reg.set_addmode(i2c::vals::Addmode::Bit7);
                 });
             }
             Address::TenBit(addr) => {
                 self.info.regs.oar1().write(|reg| {
                     reg.set_add(addr);
-                    reg.set_addmode(i2c::vals::Addmode::BIT10);
+                    reg.set_addmode(i2c::vals::Addmode::Bit10);
                 });
             }
         }
@@ -908,11 +1161,11 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
         self.info.regs.oar1().modify(|reg| reg.0 |= 1 << 14);
     }
 
-    /// Configure the secondary address (OA2) register  
+    /// Configure the secondary address (OA2) register
     fn configure_secondary_address(&mut self, addr: u8) {
         self.info.regs.oar2().write(|reg| {
             reg.set_add2(addr);
-            reg.set_endual(i2c::vals::Endual::DUAL);
+            reg.set_endual(true);
         });
     }
 
@@ -920,7 +1173,7 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
     fn configure_default_primary_address(&mut self) {
         self.info.regs.oar1().write(|reg| {
             reg.set_add(0); // Reserved address, safe to use
-            reg.set_addmode(i2c::vals::Addmode::BIT7);
+            reg.set_addmode(i2c::vals::Addmode::Bit7);
         });
         self.info.regs.oar1().modify(|reg| reg.0 |= 1 << 14);
     }
@@ -928,7 +1181,7 @@ impl<'d, M: PeriMode, IM: MasterMode> I2c<'d, M, IM> {
     /// Disable secondary address when not needed
     fn disable_secondary_address(&mut self) {
         self.info.regs.oar2().write(|reg| {
-            reg.set_endual(i2c::vals::Endual::SINGLE);
+            reg.set_endual(false);
         });
     }
 }
@@ -1253,7 +1506,7 @@ impl<'d, M: PeriMode> I2c<'d, M, MultiMaster> {
         } else if sr2.dualf() {
             // OA2 (secondary address) was matched
             let oar2 = info.regs.oar2().read();
-            if oar2.endual() != i2c::vals::Endual::DUAL {
+            if !oar2.endual() {
                 return Err(Error::Bus); // Hardware inconsistency
             }
             Ok(Address::SevenBit(oar2.add2()))
@@ -1261,11 +1514,11 @@ impl<'d, M: PeriMode> I2c<'d, M, MultiMaster> {
             // OA1 (primary address) was matched
             let oar1 = info.regs.oar1().read();
             match oar1.addmode() {
-                i2c::vals::Addmode::BIT7 => {
+                i2c::vals::Addmode::Bit7 => {
                     let addr = (oar1.add() >> 1) as u8;
                     Ok(Address::SevenBit(addr))
                 }
-                i2c::vals::Addmode::BIT10 => Ok(Address::TenBit(oar1.add())),
+                i2c::vals::Addmode::Bit10 => Ok(Address::TenBit(oar1.add())),
             }
         }
     }
@@ -1384,14 +1637,14 @@ impl<'d> I2c<'d, Async, MultiMaster> {
     /// (Read/Write) and the matched address. This method will suspend until
     /// an address match occurs.
     pub async fn listen(&mut self) -> Result<SlaveCommand, Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
         trace!("I2C slave: starting async listen for address match");
         let state = self.state;
         let info = self.info;
 
         Self::enable_interrupts(info);
 
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             Self::disable_dma_and_interrupts(info);
         });
 
@@ -1449,7 +1702,7 @@ impl<'d> I2c<'d, Async, MultiMaster> {
     ///
     /// Returns the number of bytes stored in the buffer (not total received).
     pub async fn respond_to_write(&mut self, buffer: &mut [u8]) -> Result<usize, Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
         trace!("I2C slave: starting respond_to_write, buffer_len={}", buffer.len());
 
         if buffer.is_empty() {
@@ -1462,7 +1715,7 @@ impl<'d> I2c<'d, Async, MultiMaster> {
 
         self.setup_slave_dma_base();
 
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             Self::disable_dma_and_interrupts(info);
         });
 
@@ -1483,7 +1736,7 @@ impl<'d> I2c<'d, Async, MultiMaster> {
     ///
     /// Returns the total number of bytes transmitted (data + padding).
     pub async fn respond_to_read(&mut self, data: &[u8]) -> Result<usize, Error> {
-        let _scoped_wake_guard = self.info.rcc.wake_guard();
+        let _scoped_wake_guard = WakeGuard::new(PowerMode::Sleep);
         trace!("I2C slave: starting respond_to_read, data_len={}", data.len());
 
         if data.is_empty() {
@@ -1496,7 +1749,7 @@ impl<'d> I2c<'d, Async, MultiMaster> {
 
         self.setup_slave_dma_base();
 
-        let on_drop = OnDrop::new(|| {
+        let on_drop = DropGuard::new((), |()| {
             Self::disable_dma_and_interrupts(info);
         });
 
@@ -1870,7 +2123,7 @@ impl Timings {
             (freq * 300) / 1000 + 1
         };
 
-        let mut ccr;
+        let ccr;
         let duty;
         let mode;
 
@@ -1878,23 +2131,23 @@ impl Timings {
         if frequency <= 100_000 {
             duty = Duty::Duty2_1;
             mode = Mode::Standard;
-            ccr = {
-                let ccr = clock / (frequency * 2);
-                if ccr < 4 { 4 } else { ccr }
-            };
+            // Round up like the ST HAL so SCL never runs faster than requested.
+            ccr = clock.div_ceil(frequency * 2).max(4);
         } else {
             const DUTYCYCLE: u8 = 0;
             mode = Mode::Fast;
             if DUTYCYCLE == 0 {
                 duty = Duty::Duty2_1;
-                ccr = clock / (frequency * 3);
-                ccr = if ccr < 1 { 1 } else { ccr };
+                ccr = clock.div_ceil(frequency * 3).max(1);
             } else {
                 duty = Duty::Duty16_9;
-                ccr = clock / (frequency * 25);
-                ccr = if ccr < 1 { 1 } else { ccr };
+                ccr = clock.div_ceil(frequency * 25).max(1);
             }
         }
+
+        // CCR is a 12-bit field. Larger values would be truncated to a much higher SCL frequency,
+        // so use the slowest frequency the field can hold instead.
+        let ccr = ccr.min(0xFFF);
 
         Self {
             freq: freq as u8,
@@ -1924,5 +2177,37 @@ impl<'d, M: PeriMode> SetConfig for I2c<'d, M, Master> {
         });
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scl_hz(clock: u32, frequency: u32) -> u32 {
+        let t = Timings::new(Hertz(clock), Hertz(frequency));
+        let ccr = t.ccr as u32;
+        if frequency <= 100_000 {
+            clock / (2 * ccr)
+        } else {
+            clock / (3 * ccr)
+        }
+    }
+
+    #[test]
+    fn scl_is_not_faster_than_requested() {
+        for mhz in 2..=50 {
+            let clock = mhz * 1_000_000;
+            for frequency in [10_000, 50_000, 100_000, 200_000, 400_000] {
+                assert!(scl_hz(clock, frequency) <= frequency, "{} Hz at {} MHz", frequency, mhz);
+            }
+        }
+        assert_eq!(Timings::new(Hertz(16_000_000), Hertz(400_000)).ccr, 14);
+        assert_eq!(Timings::new(Hertz(42_000_000), Hertz(400_000)).ccr, 35);
+    }
+
+    #[test]
+    fn ccr_stays_within_12_bits() {
+        assert_eq!(Timings::new(Hertz(50_000_000), Hertz(1_000)).ccr, 0xFFF);
     }
 }

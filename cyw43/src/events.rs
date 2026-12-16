@@ -102,7 +102,7 @@ crate::util::enum_from_u8! {
         /// WPA Handshake
         PSK_SUP = 46,
         COUNTRY_CODE_CHANGED = 47,
-        /// WMMAC excedded medium time
+        /// WMMAC exceeded medium time
         EXCEEDED_MEDIUM_TIME = 48,
         /// WEP ICV error occurred
         ICV_ERROR = 49,
@@ -260,7 +260,7 @@ crate::util::enum_from_u8! {
         PFN_GSCAN_FULL_RESULT = 134,
         /// Significant change in rssi of bssids being tracked
         PFN_SWC = 135,
-        /// a STA been authroized for traffic
+        /// a STA been authorized for traffic
         AUTHORIZED = 136,
         /// probe req with wl_event_rx_frame_data_t header
         PROBREQ_MSG_RX = 137,
@@ -305,20 +305,21 @@ impl Events {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Status {
     pub event_type: Event,
     pub status: u32,
+    pub reason: u32,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 pub enum Payload {
     None,
     BssInfo(BssInfo),
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 
 pub struct Message {
     pub header: Status,
@@ -339,7 +340,7 @@ struct EventMask {
 }
 
 impl EventMask {
-    const WORD_COUNT: usize = ((Event::LAST as u32 + (u32::BITS - 1)) / u32::BITS) as usize;
+    const WORD_COUNT: usize = (Event::LAST as u32).div_ceil(u32::BITS) as usize;
 
     const fn new() -> Self {
         Self {
@@ -367,6 +368,13 @@ impl EventMask {
         let n = event as u32;
         let word = n / u32::BITS;
         let bit = n % u32::BITS;
+
+        // An event code that has no variant in `Event` maps to `Event::Unknown`
+        // (0xFF), whose word index is past the end of the mask. Such an event is
+        // never enabled.
+        if word as usize >= Self::WORD_COUNT {
+            return false;
+        }
 
         self.mask[word as usize] & (1 << bit) > 0
     }
@@ -412,5 +420,29 @@ impl SharedEventMask {
 impl Default for SharedEventMask {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_enabled_with_unlisted_code() {
+        // An event code with no variant maps to `Event::Unknown`, whose word
+        // index lies past the end of the mask. Querying it must report "not
+        // enabled" instead of indexing out of bounds.
+        let mask = SharedEventMask::default();
+        assert!(!mask.is_enabled(Event::from(92)));
+        assert!(!mask.is_enabled(Event::Unknown));
+    }
+
+    #[test]
+    fn is_enabled_tracks_enabled_events() {
+        let mask = SharedEventMask::default();
+        mask.enable(&[Event::SET_SSID, Event::LAST]);
+        assert!(mask.is_enabled(Event::SET_SSID));
+        assert!(mask.is_enabled(Event::LAST));
+        assert!(!mask.is_enabled(Event::AUTH));
     }
 }

@@ -21,12 +21,12 @@ use super::util;
 use crate::can::enums::{BusError, RefCountOp, TryReadError};
 use crate::gpio::{AfType, OutputType, Pull, Speed};
 use crate::interrupt::typelevel::Interrupt;
-use crate::rcc::{self, RccPeripheral};
+use crate::rcc::{self, PowerMode, RccPeripheral, WakeGuard};
 use crate::{Peri, interrupt, peripherals};
 
 /// Interrupt handler.
 pub struct TxInterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::TXInterrupt> for TxInterruptHandler<T> {
@@ -44,7 +44,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::TXInterrupt> for TxInterruptH
 
 /// RX0 interrupt handler.
 pub struct Rx0InterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::RX0Interrupt> for Rx0InterruptHandler<T> {
@@ -57,7 +57,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::RX0Interrupt> for Rx0Interrup
 
 /// RX1 interrupt handler.
 pub struct Rx1InterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::RX1Interrupt> for Rx1InterruptHandler<T> {
@@ -70,7 +70,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::RX1Interrupt> for Rx1Interrup
 
 /// SCE interrupt handler.
 pub struct SceInterruptHandler<T: Instance> {
-    _phantom: PhantomData<T>,
+    _marker: PhantomData<T>,
 }
 
 impl<T: Instance> interrupt::typelevel::Handler<T::SCEInterrupt> for SceInterruptHandler<T> {
@@ -127,7 +127,7 @@ impl CanConfig<'_> {
     ///
     /// This is a helper that internally calls `set_bit_timing()`[Self::set_bit_timing].
     pub fn set_bitrate(self, bitrate: u32) -> Self {
-        let bit_timing = util::calc_can_timings(self.periph_clock, bitrate).unwrap();
+        let bit_timing = unwrap!(util::calc_can_timings(self.periph_clock, bitrate));
         self.set_bit_timing(bit_timing)
     }
 
@@ -167,6 +167,7 @@ impl Drop for CanConfig<'_> {
 pub struct Can<'d> {
     phantom: PhantomData<&'d ()>,
     info: InfoRef,
+    _wake_guard: WakeGuard,
     periph_clock: crate::time::Hertz,
 }
 
@@ -194,8 +195,8 @@ impl<'d> Can<'d> {
         let info = T::info();
         let regs = &T::info().regs;
 
-        set_as_af!(rx, AfType::input(Pull::None));
-        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
+        set_as_af!(rx, AfType::input(Pull::None)).persist();
+        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh)).persist();
 
         rcc::enable_and_reset::<T>();
 
@@ -229,21 +230,19 @@ impl<'d> Can<'d> {
             info.sce_interrupt.enable();
         }
 
-        set_as_af!(rx, AfType::input(Pull::None));
-        set_as_af!(tx, AfType::output(OutputType::PushPull, Speed::VeryHigh));
-
         Registers(T::regs()).leave_init_mode();
 
         Self {
             phantom: PhantomData,
             info: InfoRef::new(T::info()),
+            _wake_guard: WakeGuard::new(PowerMode::Sleep),
             periph_clock: T::frequency(),
         }
     }
 
     /// Set CAN bit rate.
     pub fn set_bitrate(&mut self, bitrate: u32) {
-        let bit_timing = util::calc_can_timings(self.periph_clock, bitrate).unwrap();
+        let bit_timing = unwrap!(util::calc_can_timings(self.periph_clock, bitrate));
         self.modify_config().set_bit_timing(bit_timing);
     }
 
@@ -273,6 +272,17 @@ impl<'d> Can<'d> {
         }
     }
 
+    /// Blocking version of enable. Enables the peripheral and synchronizes with the bus.
+    ///
+    /// This will wait for 11 consecutive recessive bits (bus idle state).
+    /// In loopback or internal modes, this typically completes very quickly.
+    pub fn blocking_enable(&mut self) {
+        while self.info.regs.enable_non_blocking().is_err() {
+            // CAN initialization is usually quick, especially in loopback mode
+            // Simple busy wait is acceptable for this one-time initialization
+        }
+    }
+
     /// Enables or disables the peripheral from automatically wakeup when a SOF is detected on the bus
     /// while the peripheral is in sleep mode
     pub fn set_automatic_wakeup(&mut self, enabled: bool) {
@@ -294,7 +304,7 @@ impl<'d> Can<'d> {
 
     /// Put the peripheral in sleep mode
     ///
-    /// When the peripherial is in sleep mode, messages can still be queued for transmission
+    /// When the peripheral is in sleep mode, messages can still be queued for transmission
     /// and any previously received messages can be read from the receive FIFOs, however
     /// no messages will be transmitted and no additional messages will be received.
     ///
@@ -343,6 +353,18 @@ impl<'d> Can<'d> {
         self.split().0.write(frame).await
     }
 
+    /// Blocking write frame.
+    ///
+    /// If the TX queue is full, this will wait until there is space.
+    pub fn blocking_write(&mut self, frame: &Frame) -> TransmitStatus {
+        loop {
+            match self.try_write(frame) {
+                Ok(status) => return status,
+                Err(TryWriteError::Full) => continue,
+            }
+        }
+    }
+
     /// Attempts to transmit a frame without blocking.
     ///
     /// Returns [Err(TryWriteError::Full)] if the frame can not be queued for transmission now.
@@ -359,7 +381,7 @@ impl<'d> Can<'d> {
     /// Waits for a specific transmit mailbox to become empty
     pub async fn flush(&self, mb: Mailbox) {
         CanTx {
-            _phantom: PhantomData,
+            _marker: PhantomData,
             info: TxInfoRef::new(&self.info),
         }
         .flush_inner(mb)
@@ -374,7 +396,7 @@ impl<'d> Can<'d> {
     /// and a frame with equal priority is already queued for transmission.
     pub async fn flush_any(&self) {
         CanTx {
-            _phantom: PhantomData,
+            _marker: PhantomData,
             info: TxInfoRef::new(&self.info),
         }
         .flush_any_inner()
@@ -384,7 +406,7 @@ impl<'d> Can<'d> {
     /// Waits until all of the transmit mailboxes become empty
     pub async fn flush_all(&self) {
         CanTx {
-            _phantom: PhantomData,
+            _marker: PhantomData,
             info: TxInfoRef::new(&self.info),
         }
         .flush_all_inner()
@@ -416,6 +438,19 @@ impl<'d> Can<'d> {
         RxMode::read(&self.info).await
     }
 
+    /// Blocking read frame.
+    ///
+    /// If no CAN frame is in the RX buffer, this will wait until there is one.
+    pub fn blocking_read(&mut self) -> Result<Envelope, BusError> {
+        loop {
+            match self.try_read() {
+                Ok(envelope) => return Ok(envelope),
+                Err(TryReadError::Empty) => continue,
+                Err(TryReadError::BusError(e)) => return Err(e),
+            }
+        }
+    }
+
     /// Attempts to read a CAN frame without blocking.
     ///
     /// Returns [Err(TryReadError::Empty)] if there are no frames in the rx queue.
@@ -434,11 +469,11 @@ impl<'d> Can<'d> {
     pub fn split<'c>(&'c mut self) -> (CanTx<'d>, CanRx<'d>) {
         (
             CanTx {
-                _phantom: PhantomData,
+                _marker: PhantomData,
                 info: TxInfoRef::new(&self.info),
             },
             CanRx {
-                _phantom: PhantomData,
+                _marker: PhantomData,
                 info: RxInfoRef::new(&self.info),
             },
         )
@@ -480,6 +515,11 @@ impl<'d, const TX_BUF_SIZE: usize, const RX_BUF_SIZE: usize> BufferedCan<'d, TX_
         self.tx.write(frame).await
     }
 
+    /// Blocking write frame to TX buffer.
+    pub fn blocking_write(&mut self, frame: &Frame) {
+        self.tx.blocking_write(frame)
+    }
+
     /// Returns a sender that can be used for sending CAN frames.
     pub fn writer(&self) -> BufferedCanSender {
         self.tx.writer()
@@ -488,6 +528,11 @@ impl<'d, const TX_BUF_SIZE: usize, const RX_BUF_SIZE: usize> BufferedCan<'d, TX_
     /// Async read frame from RX buffer.
     pub async fn read(&mut self) -> Result<Envelope, BusError> {
         self.rx.read().await
+    }
+
+    /// Blocking read frame from RX buffer.
+    pub fn blocking_read(&mut self) -> Result<Envelope, BusError> {
+        self.rx.blocking_read()
     }
 
     /// Attempts to read a CAN frame without blocking.
@@ -518,7 +563,7 @@ impl<'d, const TX_BUF_SIZE: usize, const RX_BUF_SIZE: usize> BufferedCan<'d, TX_
 
 /// CAN driver, transmit half.
 pub struct CanTx<'d> {
-    _phantom: PhantomData<&'d ()>,
+    _marker: PhantomData<&'d ()>,
     info: TxInfoRef,
 }
 
@@ -538,6 +583,18 @@ impl<'d> CanTx<'d> {
             Poll::Pending
         })
         .await
+    }
+
+    /// Blocking write frame.
+    ///
+    /// If the TX queue is full, this will wait until there is space.
+    pub fn blocking_write(&mut self, frame: &Frame) -> TransmitStatus {
+        loop {
+            match self.try_write(frame) {
+                Ok(status) => return status,
+                Err(TryWriteError::Full) => continue,
+            }
+        }
     }
 
     /// Attempts to transmit a frame without blocking.
@@ -690,6 +747,20 @@ impl<'d, const TX_BUF_SIZE: usize> BufferedCanTx<'d, TX_BUF_SIZE> {
         waker(); // Wake for Tx
     }
 
+    /// Blocking write frame to TX buffer.
+    pub fn blocking_write(&mut self, frame: &Frame) {
+        loop {
+            match self.tx_buf.try_send(*frame) {
+                Ok(()) => {
+                    let waker = self.info.tx_waker;
+                    waker();
+                    return;
+                }
+                Err(_) => continue, // Channel full, continue waiting
+            }
+        }
+    }
+
     /// Returns a sender that can be used for sending CAN frames.
     pub fn writer(&self) -> BufferedCanSender {
         BufferedCanSender {
@@ -702,7 +773,7 @@ impl<'d, const TX_BUF_SIZE: usize> BufferedCanTx<'d, TX_BUF_SIZE> {
 /// CAN driver, receive half.
 #[allow(dead_code)]
 pub struct CanRx<'d> {
-    _phantom: PhantomData<&'d ()>,
+    _marker: PhantomData<&'d ()>,
     info: RxInfoRef,
 }
 
@@ -714,6 +785,19 @@ impl<'d> CanRx<'d> {
     /// Returns a tuple of the time the message was received and the message frame
     pub async fn read(&mut self) -> Result<Envelope, BusError> {
         RxMode::read(&self.info).await
+    }
+
+    /// Blocking read frame.
+    ///
+    /// If no CAN frame is in the RX buffer, this will wait until there is one.
+    pub fn blocking_read(&mut self) -> Result<Envelope, BusError> {
+        loop {
+            match self.try_read() {
+                Ok(envelope) => return Ok(envelope),
+                Err(TryReadError::Empty) => continue,
+                Err(TryReadError::BusError(e)) => return Err(e),
+            }
+        }
     }
 
     /// Attempts to read a CAN frame without blocking.
@@ -781,6 +865,17 @@ impl<'d, const RX_BUF_SIZE: usize> BufferedCanRx<'d, RX_BUF_SIZE> {
     /// Async read frame from RX buffer.
     pub async fn read(&mut self) -> Result<Envelope, BusError> {
         self.rx_buf.receive().await
+    }
+
+    /// Blocking read frame from RX buffer.
+    pub fn blocking_read(&mut self) -> Result<Envelope, BusError> {
+        loop {
+            match self.try_read() {
+                Ok(envelope) => return Ok(envelope),
+                Err(TryReadError::Empty) => continue,
+                Err(TryReadError::BusError(e)) => return Err(e),
+            }
+        }
     }
 
     /// Attempts to read a CAN frame without blocking.
@@ -1002,25 +1097,21 @@ impl TxMode {
         tsr.tme(Mailbox::Mailbox0.index()) || tsr.tme(Mailbox::Mailbox1.index()) || tsr.tme(Mailbox::Mailbox2.index())
     }
     pub fn on_interrupt<T: Instance>(&self) {
-        T::info().state.lock(|state| {
-            let tx_mode = &state.borrow().tx_mode;
-
-            match tx_mode {
-                TxMode::NonBuffered(waker) => waker.wake(),
-                TxMode::Buffered(buf) => {
-                    while self.buffer_free::<T>() {
-                        match buf.tx_receiver.try_receive() {
-                            Ok(frame) => {
-                                _ = Registers(T::regs()).transmit(&frame);
-                            }
-                            Err(_) => {
-                                break;
-                            }
+        match self {
+            TxMode::NonBuffered(waker) => waker.wake(),
+            TxMode::Buffered(buf) => {
+                while self.buffer_free::<T>() {
+                    match buf.tx_receiver.try_receive() {
+                        Ok(frame) => {
+                            _ = Registers(T::regs()).transmit(&frame);
+                        }
+                        Err(_) => {
+                            break;
                         }
                     }
                 }
             }
-        });
+        }
     }
 
     fn register(&self, arg: &core::task::Waker) {
@@ -1188,17 +1279,18 @@ foreach_peripheral!(
     // CAN1 owns the filter bank and needs to be enabled in order
     // for CAN2 to receive messages.
     (can, CAN1) => {
-        cfg_if::cfg_if! {
-            if #[cfg(all(
+        cfg_select! {
+            all(
                 any(stm32l4, stm32f72x, stm32f73x),
                 not(any(stm32l49x, stm32l4ax))
-            ))] {
+            ) => {
                 // Most L4 devices and some F7 devices use the name "CAN1"
                 // even if there is no "CAN2" peripheral.
                 unsafe impl FilterOwner for peripherals::CAN1 {
                     const NUM_FILTER_BANKS: u8 = 14;
                 }
-            } else {
+            }
+            _ => {
                 unsafe impl FilterOwner for peripherals::CAN1 {
                     const NUM_FILTER_BANKS: u8 = 28;
                 }
